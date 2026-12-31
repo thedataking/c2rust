@@ -10,16 +10,17 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .build import HERE, WORK, link
+from .build import HERE, WORK, link, source
 from .compare import compare, included
 
 
 def cache_key(project, src):
     # Includes driver/trace, project flags, exclusions, inline seeds, upstream
     # fixtures and test code. Hash the archives themselves, not zip metadata.
+    extra = [source(*s, offline=True) for s in getattr(project, "EXTRA_SOURCES", ())]
     files = [
         path
-        for root in (src, project.PROJECT, HERE / "sdk")
+        for root in (src, project.PROJECT, HERE / "sdk", *extra)
         for path in root.rglob("*")
         if not {".git", "__pycache__"}.intersection(path.relative_to(root).parts)
         and path.is_file()
@@ -36,7 +37,7 @@ def cache_key(project, src):
         files.append(Path(sdk.strip()) / "SDKSettings.json")
     versions = [
         subprocess.check_output([cmd, "--version"], text=True, timeout=10)
-        for cmd in ("cc", "c++", "cmake", "ninja")
+        for cmd in ("cc", "c++", getattr(project, "BUILD_SYSTEM", "cmake"), "ninja")
     ]
     keys = (
         "CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS SDKROOT DEVELOPER_DIR "

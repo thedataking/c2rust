@@ -29,7 +29,7 @@ def locked_build(build):
 
 
 def source(repo, revision, *, offline):
-    path = WORK / "src" / repo.split("/")[-1]
+    path = WORK / "src" / repo.split("/")[-1].removesuffix(".git")
     if not path.exists():
         if offline:
             raise SystemExit(f"missing source checkout {path}")
@@ -39,7 +39,7 @@ def source(repo, revision, *, offline):
                 "clone",
                 "--depth=1",
                 f"--revision={revision}",
-                f"https://github.com/{repo}.git",
+                repo if "://" in repo else f"https://github.com/{repo}.git",
                 path,
             ],
             check=True,

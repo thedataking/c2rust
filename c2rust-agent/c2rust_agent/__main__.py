@@ -52,18 +52,22 @@ def cli(argv):
     mode.add_argument("--rust", type=Path, help="rebuild a copy instead of transpiling")
     mode.add_argument("--refactored", action="store_true", help="also run both passes")
     suite = original.add_mutually_exclusive_group()
-    suite.add_argument("--all", action="store_true", help="run both entire corpora")
+    suite.add_argument("--all", action="store_true", help="run the full input set")
     suite.add_argument(
         "--internal", action="store_true", help="only XML_TESTING runtests"
     )
     for command in (check, original):
-        command.add_argument("project", choices=["json-c", "libexpat"])
+        command.add_argument(
+            "project", choices=["json-c", "libexpat", "dav1d", "dav1d-asm"]
+        )
     args = parser.parse_args(argv)
-    if args.project != "libexpat" and (args.all or args.internal):
-        parser.error("--all and --internal require libexpat")
+    if args.internal and args.project != "libexpat":
+        parser.error("--internal requires libexpat")
+    if args.all and args.project == "json-c":
+        parser.error("--all requires libexpat or dav1d")
     if args.rust and not args.rust.is_dir():
         parser.error(f"no directory {args.rust}")
-    project = import_module(f"projects.{args.project}.run")
+    project = import_module(f"projects.{args.project.removesuffix('-asm')}.run")
     if args.command == "check":
         from .check import check_project
 

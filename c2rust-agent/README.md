@@ -8,8 +8,8 @@ tests edits in a separate Git repository against its HEAD and the original C.
 
 On macOS use Xcode (including `xcrun llvm-profdata` and `xcrun llvm-cov`),
 Homebrew LLVM 23, CMake 3.24+, Ninja, Git 2.49+, uv and the repository Rust
-toolchain. Install ShellCheck for json-c's shell lint test. Start at the
-repository root.
+toolchain. Install Meson for dav1d and ShellCheck for json-c's shell lint
+test. Start at the repository root.
 
 ```sh
 llvm="$(brew --prefix llvm)"
@@ -21,10 +21,13 @@ cd c2rust-agent
 uv sync
 uv run c2rust-agent compare json-c
 uv run c2rust-agent compare libexpat
+uv run c2rust-agent compare dav1d
+uv run c2rust-agent compare dav1d-asm
 ```
 
-The two `projects/*/run.py` scripts also call `compare`. Add `--refactored` to run
+The `projects/*/run.py` scripts also call `compare`. Add `--refactored` to run
 both refactoring passes or `--rust PATH` to compare an existing crate.
+`--refactored` doesn't work for dav1d yet, the refactored crate doesn't compile.
 A translation is regenerated in `work/compare/<project>/{untouched,refactored}`.
 Only one comparison can use each build at a time.
 
@@ -33,8 +36,16 @@ suite (`runtests` or `test_xmlwf.py`). Expat takes the first 512 sorted files
 per archive plus regressions. For `compare libexpat` use `--all` for both
 complete archives or `--internal` for the separate XML_TESTING suite alone.
 
+dav1d runs on macOS arm64 only so far. `dav1d` builds without assembly.
+`dav1d-asm` links Meson's assembly objects and also runs checkasm, which compares
+single functions of the library with their assembly versions. Both compare the
+checksum of every frame at one and four threads, and the results of the upstream
+fuzz cases. The default leaves out 237 of the 358 clips in `8-bit/data` and stops
+one clip after 300 frames. Add `--all` for all clips at full length.
+
 `compare` fetches missing clean clones in `work/src/` (json-c `c378624`,
-libexpat `fcdb953`) and `work/downloads/expat-{parse,parsebuffer}/public.zip`.
+libexpat `fcdb953`, dav1d `5d638755`, dav1d-test-data `1095ef05`, checkasm
+`0df02535`) and `work/downloads/expat-{parse,parsebuffer}/public.zip`.
 The archives are unpinned, so a new download can change the inputs.
 
 ## Check a change offline
@@ -51,6 +62,12 @@ git -C work/edited commit -m 'Accept starting translation'
 uv run --offline c2rust-agent check json-c --rust work/edited \
     --items src::json_c_version::json_c_version_num
 ```
+
+An edit to dav1d has to pass in both builds, because each finds mistakes that the
+other misses. Copy each crate separately, apply the edit to both and check each
+with its own project name. Each crate contains both bit depths. For example, use
+`src::cdef_tmpl::cdef_find_dir_c` for 8 bits and `src::cdef_tmpl_2::cdef_find_dir_c`
+for 10 and 12 bits.
 
 `--rust` defaults to the current directory. Use a separate Git repository.
 List free functions in `lib.rs` or `src/*.rs` by their `tools/split_rust` paths,

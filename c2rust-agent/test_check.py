@@ -137,11 +137,12 @@ def test_check(tiny, crate, tmp_path):
     # Both sides of one line ran, in different binaries. Only the failing
     # input was replayed against C after filling the cache.
     verify(tiny, crate, RUST.replace("41 }", "40 + 1 }"), "pass")
-    assert tiny.calls.count("c") == 11
+    replays = tiny.calls.count("c") - 10
+    assert replays in (1, 2)  # Both Rust builds can fail before one is canceled.
     (tiny.PROJECT / "exclude").write_text("2 omitted\n3 omitted\n")
     partial = verify(tiny, crate, RUST.replace("42 }", "43 }"), "untested")
     assert partial["untested"][0]["line"] == 8
-    assert tiny.calls.count("c") == 16
+    assert tiny.calls.count("c") == 15 + replays
 
 
 def test_edits(tiny, crate):
@@ -332,6 +333,22 @@ def test_cache_key_includes_inputs_and_build(tiny, tmp_path, monkeypatch):
     assert cache.cache_key(tiny, src) == initial
     monkeypatch.setenv("CFLAGS", "-DOTHER")
     assert cache.cache_key(tiny, src) != initial
+
+
+def test_extra_source_url(tiny, tmp_path):
+    src = build.WORK / "src/tiny"
+    origin = shutil.copytree(src, tmp_path / "data.git")
+    repo = origin.as_uri()
+    initial = cache.cache_key(tiny, src)
+    tiny.EXTRA_SOURCES = [(repo, tiny.REVISION)]
+    with pytest.raises(SystemExit, match="missing source"):
+        cache.cache_key(tiny, src)
+    data = build.source(repo, tiny.REVISION, offline=False)
+    assert data == build.WORK / "src/data"
+    assert cache.cache_key(tiny, src) != initial
+    (data / "lib.c").write_text("changed")
+    with pytest.raises(SystemExit, match="expected clean"):
+        cache.cache_key(tiny, src)
 
 
 def test_timeout(tmp_path):
