@@ -980,7 +980,8 @@ impl<'c> Translation<'c> {
             }
         }
 
-        let mut preserves_flags = true;
+        // On x86, C compilers assume that all assembly changes the flags.
+        let mut preserves_flags = !matches!(arch, Arch::X86 | Arch::X86_64);
         let mut read_only = true;
 
         // Clobbers

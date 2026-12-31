@@ -22,8 +22,8 @@ pub unsafe extern "C" fn six() -> ::core::ffi::c_int {
     ::core::arch::asm!(
         "add {0}, {1}\n", "\t\n", inlateout(reg) < ::c2rust_asm_casts::AsmCast < _, _ >
         as ::c2rust_asm_casts::AsmCastTrait < _, _ > > ::cast_in(c2rust_output,
-        c2rust_input) => c2rust_inner, inlateout(reg) six_0 => _,
-        options(preserves_flags, pure, readonly, att_syntax)
+        c2rust_input) => c2rust_inner, inlateout(reg) six_0 => _, options(pure, readonly,
+        att_syntax)
     );
     <::c2rust_asm_casts::AsmCast<_, _> as ::c2rust_asm_casts::AsmCastTrait<_, _>>::cast_out(
         c2rust_output,
