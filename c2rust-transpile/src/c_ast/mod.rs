@@ -75,7 +75,8 @@ pub type CEnumConstantId = CDeclId; // Enum's need to point to child 'DeclKind::
 pub struct TypedAstContext {
     main_file: PathBuf,
 
-    c_types: HashMap<CTypeId, CType>,
+    // Ordered, because `try_type_for_kind` returns the first match.
+    c_types: IndexMap<CTypeId, CType>,
     c_exprs: HashMap<CExprId, CExpr>,
     c_stmts: HashMap<CStmtId, CStmt>,
 

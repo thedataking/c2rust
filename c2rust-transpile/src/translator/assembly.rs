@@ -741,7 +741,7 @@ impl<'c> Translation<'c> {
         };
 
         // Detect and pair inputs/outputs that constrain themselves to the same register
-        let mut inputs_by_register = HashMap::new();
+        let mut inputs_by_register = IndexMap::new();
         let mut other_inputs = Vec::new();
         for (i, input) in inputs.iter().enumerate() {
             let combined_idx = i + outputs.len();
@@ -766,10 +766,10 @@ impl<'c> Translation<'c> {
                 Ok((mut dir_spec, mem_only, parsed)) => {
                     // Add to args list; if a matching in_expr is found, this is
                     // an inout and we remove the output from the outputs list
-                    let mut in_expr = inputs_by_register.remove(&parsed);
+                    let mut in_expr = inputs_by_register.shift_remove(&parsed);
                     if in_expr.is_none() {
                         // Also check for by-index references to this output
-                        in_expr = inputs_by_register.remove(&output_idx.to_string());
+                        in_expr = inputs_by_register.shift_remove(&output_idx.to_string());
                     }
                     // Extract expression
                     let in_expr = in_expr.map(|(i, operand)| (i, operand.expression));
