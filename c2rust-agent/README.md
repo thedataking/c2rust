@@ -40,8 +40,9 @@ dav1d runs on macOS arm64 only so far. `dav1d` builds without assembly.
 `dav1d-asm` links Meson's assembly objects and also runs checkasm, which compares
 single functions of the library with their assembly versions. Both compare the
 checksum of every frame at one and four threads, and the results of the upstream
-fuzz cases. The default leaves out 237 of the 358 clips in `8-bit/data` and stops
-one clip after 300 frames. Add `--all` for all clips at full length.
+fuzz cases. 178 clips also run with bottom-up pictures. The default leaves out 237
+of the 358 clips in `8-bit/data` and stops one clip after 300 frames. Add `--all`
+for all clips at full length.
 
 `compare` fetches missing clean clones in `work/src/` (json-c `c378624`,
 libexpat `fcdb953`, dav1d `5d638755`, dav1d-test-data `1095ef05`, checkasm
@@ -102,8 +103,8 @@ them, and nothing may still declare a function that lost `#[no_mangle]` or chang
 its signature, or a changed static.
 
 Unsupported are new or deleted files, modules, macros, conditional compilation,
-`todo!`, `unimplemented!`, and attributes other than `#[inline]`, `#[no_mangle]`,
-and `derive` and `repr` on types.
+`todo!`, `unimplemented!`, and attributes other than `#[no_mangle]`, `#[cold]`,
+`#[inline]` with its variants, and `derive` and `repr` on types.
 
 ### Results
 

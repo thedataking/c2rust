@@ -103,6 +103,9 @@ def cases(src, work, programs, args):
         name = test["name"]
         if prog == "checkasm":
             commands[name] = [prog, "42"]
+            # Seed 42 keeps direction 0 at 8 bits and misses some clipping.
+            # Seeds 768–775 change the winner and hit both limits at both depths.
+            commands[f"{name}/cdef"] = [prog, "--test=cdef_*", "--repeat=8", "768"]
         elif prog in FUZZERS:
             # These drivers skip damaged IVF headers that stop the CLI.
             for driver in FUZZERS:
@@ -126,13 +129,29 @@ def cases(src, work, programs, args):
             if args.all and "--limit=300" in flags:
                 flags.remove("--limit=300")
             output = ["--muxer", "framemd5", "-o", "-"]
-            for n in ("1", "4"):
-                cmd = [prog, "-q", "--threads", n, "-i", path, *flags, *output]
-                commands[f"{depth}/{name}/t{n}"] = cmd
+            runs = {"t1": ["--threads", "1"], "t4": ["--threads", "4"]}
+            if group == "quantizer" or depth == "12-bit":
+                # Pictures stored bottom-up, which callers of the library can ask for.
+                # These clips are short and cover every bit depth.
+                runs["negstride"] = ["--threads", "1", "--negstride"]
+            if (depth, group, file) == ("8-bit", "data", "00000000.ivf"):
+                # Without --threads, dav1d asks how many processors there are.
+                runs["auto"] = []
+            for run_name, options in runs.items():
+                commands[f"{depth}/{name}/{run_name}"] = [
+                    prog,
+                    "-q",
+                    *options,
+                    "-i",
+                    path,
+                    *flags,
+                    *output,
+                ]
 
-    if len(commands) != 2 * ((804 if args.all else 567) + 149) + (
-        "checkasm" in programs
-    ):
+    threads = 2 * ((804 if args.all else 567) + 149)
+    negstride, auto, checkasm = 178, 1, 2 * ("checkasm" in programs)
+    expected = threads + negstride + auto + checkasm
+    if len(commands) != expected:
         raise Failure("inputs", f"unexpected dav1d test set ({len(commands)} inputs)")
 
     async def execute(directory, name, env):

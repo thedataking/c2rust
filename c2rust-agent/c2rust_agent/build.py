@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -143,6 +144,8 @@ def translate(build, rows, refactor):
     (build / "transpile.log").write_bytes(result.stdout)
     if result.returncode or b"Error while processing" in result.stdout:
         raise SystemExit(result.stdout.decode(errors="replace") + "\ntranspile failed")
+    # The transpiler pins an older Rust than the one that compiles the crate here.
+    shutil.copy(ROOT / "rust-toolchain.toml", crate)
     if refactor:
         # Invoke the same passes directly. The driver can report success even
         # when --cargo fails to recover a rustc invocation.

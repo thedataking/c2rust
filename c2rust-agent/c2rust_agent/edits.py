@@ -15,6 +15,7 @@ from .uses import ITEMS, RUST, TYPES, declarations, label, parse, type_name
 
 IN_TRAITS = ("function_signature_item", "associated_type")
 IGNORED = {".git", "target", "Cargo.lock", "check.json"}
+HINT = rb"#\[(inline(\((always|never)\))?|cold)\]"
 DETAILS = Query(
     RUST,
     """
@@ -133,9 +134,10 @@ def split(path, text, items, public, original=None):
                     "scope", f"ambiguous item, test or conditional item {name}"
                 )
             for a in attrs:
-                if a not in (b"#[inline]", b"#[no_mangle]") and not (
-                    node.type in TYPES and a.startswith((b"#[derive(", b"#[repr("))
-                ):
+                on_type = node.type in TYPES and a.startswith(
+                    (b"#[derive(", b"#[repr(")
+                )
+                if a != b"#[no_mangle]" and not on_type and not re.fullmatch(HINT, a):
                     rest.append((f"unsupported attribute: {name}", a))
             if impl:
                 # A changed first line replaces all methods.
@@ -326,8 +328,9 @@ def edits(head, current, items, public):
                 replaced.add((x.text, ax))
             static = x and x.type == "static_item"
             function = x and x.type == "function_item"
+            hidden = b"#[no_mangle]" in ax and b"#[no_mangle]" not in ay
             if static or (
-                function and not (y and ax == ay and signature(x) == signature(y))
+                function and (not y or hidden or signature(x) != signature(y))
             ):
                 linked.add(label(x))
     if replaced or linked:

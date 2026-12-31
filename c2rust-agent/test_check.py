@@ -321,9 +321,8 @@ def test_ordinary_edits(tiny, crate):
     (crate / "Cargo.lock").touch()
     (crate / "tests/new.rs").write_text("#[test] fn fresh() {}")
     renamed = RUST.replace("x: i32) -> i32 {", "arg: i32) -> i32 {\n    let x = arg;")
-    helper = (
-        "\n// helper\nuse std::mem;\n\n/// Value\n#[inline]\nfn value() -> i32 { 41 }\n"
-    )
+    helper = "\n// helper\nuse std::mem;\n\n/// Value\n#[cold]\n#[inline(never)]\n"
+    helper += "fn value() -> i32 { 41 }\n"
     verify(
         tiny,
         crate,
@@ -665,6 +664,8 @@ def test_copies(tiny, items):
     ]:
         report = verify(tiny, items, text.replace(old, new), "scope", [item])
         assert report["detail"] == f"src/other.rs {detail}"
+    cold = text.replace("#[no_mangle]\npub extern", "#[cold]\n#[no_mangle]\npub extern")
+    verify(tiny, items, cold, "pass", ["item"])
 
 
 def test_match_arm(tiny, crate):
