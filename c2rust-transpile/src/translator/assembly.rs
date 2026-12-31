@@ -817,7 +817,21 @@ impl<'c> Translation<'c> {
             arch,
         )?;
 
-        let rewritten_asm = prolog + &rewritten_asm + &epilog;
+        let mut rewritten_asm = prolog + &rewritten_asm + &epilog;
+
+        // C allows operands that the template doesn't mention. Rust doesn't, so
+        // mention them in a comment if that can't hide a mistake: a template with
+        // instructions may use an unmentioned register operand by the register's
+        // name, which we don't know.
+        let is_empty = asm.trim().is_empty();
+        for (i, arg) in args.iter().enumerate() {
+            let used = [format!("{{{i}}}"), format!("{{{i}:")]
+                .iter()
+                .any(|reference| rewritten_asm.contains(reference));
+            if arg.is_positional() && !used && (is_empty || arg.mem_only) {
+                rewritten_asm.push_str(&format!("/* {{{i}}} */"));
+            }
+        }
 
         // Emit assembly template
         for line in rewritten_asm.split('\n') {
