@@ -1,0 +1,20 @@
+[project]
+name = "c2rust-agent"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[build-system]
+requires = ["uv_build>=0.9,<1"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
+
+[dependency-groups]
+dev = ["pytest>=9", "ruff", "ty"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+norecursedirs = ["work", ".venv", ".*"]
