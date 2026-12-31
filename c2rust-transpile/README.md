@@ -13,6 +13,9 @@ The transpiler module is invoked using the `transpile` sub-command of `c2rust`:
 c2rust transpile [args] compile_commands.json [-- extra-clang-args]
 ```
 
+If `compile_commands.json` lists `foo.c` more than once, the first entry becomes `foo.rs` and later ones `foo_2.rs`, `foo_3.rs`, and so on.
+The transpiler skips a later entry with a warning if it exports no symbols or exports a symbol an earlier entry for that file already exports.
+
 The transpiler can also be given source files directly, which is ideal for projects that are trivially compiled, e.g.:
 
 ```sh

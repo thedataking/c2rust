@@ -580,6 +580,49 @@ fn test_spin() {
     transpile("spin.c").arch_specific(true).run();
 }
 
+fn transpile_variants(file: &str, flags: &[&str], args: &[&str]) -> tempfile::TempDir {
+    let dir = Path::new("tests/snapshots").canonicalize().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("compile_commands.json");
+    let mut cmds = flags.iter().map(|flags| {
+        serde_json::json!({"directory": dir, "file": file, "command": format!("cc {flags} -c {file}")})
+    }).collect_vec();
+    cmds.push(serde_json::json!({"directory": dir, "file": file, "arguments": args}));
+    fs::write(&db, serde_json::to_vec(&cmds).unwrap()).unwrap();
+    let mut cfg = config(Edition2021);
+    cfg.translate_const_macros = c2rust_transpile::TranslateMacros::None;
+    cfg.emit_modules = true;
+    cfg.emit_build_files = true;
+    cfg.output_dir = Some(tmp.path().to_owned());
+    c2rust_transpile::transpile(cfg, &db, &[]);
+    rustc(&tmp.path().join("lib.rs")).run();
+    tmp
+}
+
+#[test]
+fn test_template_variants() {
+    let args = ["cc", "-D", "BITDEPTH=16", "-UDEBUG", "-c", "template.c"];
+    let flags = ["-DBITDEPTH=8", "-DBITDEPTH=8", "-x c++", ""];
+    let tmp = transpile_variants("template.c", &flags, &args);
+    let src = tmp.path().join("src");
+    for name in ["template", "template_2"] {
+        let rust = fs::read_to_string(src.join(format!("{name}.rs"))).unwrap();
+        insta::assert_snapshot!(format!("transpile@{name}.c"), rust);
+    }
+    assert!(!src.join("template_3.rs").exists());
+}
+
+#[test]
+fn test_shared_and_static() {
+    let args = ["cc", "-o", "static.o", "-c", "two.c"];
+    let tmp = transpile_variants("two.c", &["-Dtwo_EXPORTS -fPIC -o shared.o"], &args);
+    let src = tmp.path().join("src");
+    let rust = fs::read_to_string(src.join("two.rs")).unwrap();
+    assert!(rust.contains("return 2"));
+    assert!(!src.join("two_2.rs").exists());
+    assert!(!src.join("two_2.c_decls.json").exists());
+}
+
 #[test]
 fn test_simd_build_files_on_workspace_toolchain() {
     let fixture = tempfile::tempdir().unwrap();

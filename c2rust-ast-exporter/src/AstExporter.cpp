@@ -3383,9 +3383,9 @@ Outputs process(int argc, const char *argv[], int *result,
     MyFrontendActionFactory myFrontendActionFactory(&outputs);
 
     *result = Tool.run(&myFrontendActionFactory);
-    assert(outputs.size() == 1 && "Expected exactly one output.");
+    assert(outputs.size() <= 1 && "Expected at most one output.");
 
-    if (preprocessed) {
+    if (preprocessed && !outputs.empty()) {
         // The AST run above already reported diagnostics; don't repeat them.
         IgnoringDiagConsumer diagConsumer;
         Tool.setDiagnosticConsumer(&diagConsumer);

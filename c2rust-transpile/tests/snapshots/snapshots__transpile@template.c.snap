@@ -1,0 +1,8 @@
+---
+source: c2rust-transpile/tests/snapshots.rs
+expression: rust
+---
+#[no_mangle]
+pub unsafe extern "C" fn apply_8() -> ::core::ffi::c_int {
+    return 8 as ::core::ffi::c_int;
+}

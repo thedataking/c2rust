@@ -1409,29 +1409,14 @@ impl TypedAstContext {
         for &decl_id in &self.c_decls_top {
             let decl = self.index(decl_id);
             use CDeclKind::*;
-            let is_wanted = match decl.kind {
-                Function {
-                    body: Some(_),
-                    is_global: true,
-                    is_inline,
-                    is_inline_externally_visible,
-                    ..
-                    // Depending on the C specification and dialect, an inlined function
-                    // may be externally visible. We rely on clang to determine visibility.
-                } if !is_inline || is_inline_externally_visible => true,
-                Function {
-                    body: Some(_),
-                    ..
-                } if want_unused_functions => true,
-                Variable {
-                    is_defn: true,
-                    is_externally_visible: true,
-                    ..
-                } => true,
-                Variable { ref attrs, .. } | Function { ref attrs, .. }
-                    if attrs.contains(&Attribute::Used) => true,
-                _ => false,
-            };
+            let is_wanted = decl.kind.exported_name().is_some()
+                || match &decl.kind {
+                    Function { body: Some(_), .. } if want_unused_functions => true,
+                    Variable { attrs, .. } | Function { attrs, .. } => {
+                        attrs.contains(&Attribute::Used)
+                    }
+                    _ => false,
+                };
 
             if is_wanted {
                 to_walk.push(decl_id);
@@ -2056,6 +2041,27 @@ pub enum CDeclKind {
 }
 
 impl CDeclKind {
+    pub(crate) fn exported_name(&self) -> Option<&str> {
+        match self {
+            // Clang determines inline visibility for the selected C dialect.
+            Self::Function {
+                body: Some(_),
+                is_global: true,
+                is_inline,
+                is_inline_externally_visible,
+                name,
+                ..
+            } if !is_inline || *is_inline_externally_visible => Some(name),
+            Self::Variable {
+                is_defn: true,
+                is_externally_visible: true,
+                ident,
+                ..
+            } => Some(ident),
+            _ => None,
+        }
+    }
+
     pub fn get_name(&self) -> Option<&String> {
         use CDeclKind::*;
         Some(match self {

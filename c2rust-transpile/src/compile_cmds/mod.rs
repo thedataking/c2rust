@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use failure::Error;
-use log::warn;
 use regex::Regex;
 use serde_derive::{Deserialize, Serialize};
 
@@ -22,10 +21,10 @@ pub struct CompileCmd {
     /// to rerun the exact compilation step for the translation unit in the environment
     /// the build system uses. Parameters use shell quoting and shell escaping of quotes,
     /// with ‘"’ and ‘\’ being the only special characters. Shell expansion is not supported.
-    #[serde(skip_deserializing)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// The compile command executed as list of strings. Either arguments or command is required.
-    #[serde(default, skip_deserializing)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arguments: Vec<String>,
     /// The name of the output created by this compilation step. This field is optional. It can
     /// be used to distinguish different processing modes of the same input file.
@@ -33,6 +32,22 @@ pub struct CompileCmd {
 }
 
 impl CompileCmd {
+    pub fn defines(&self) -> String {
+        let args = self.command.as_deref().and_then(shlex::split);
+        let mut args = args.as_ref().unwrap_or(&self.arguments).iter();
+        let mut flags = vec![];
+        while let Some(arg) = args.next() {
+            if arg == "-D" || arg == "-U" {
+                if let Some(value) = args.next() {
+                    flags.push(format!("{arg}{value}"));
+                }
+            } else if arg.starts_with("-D") || arg.starts_with("-U") {
+                flags.push(arg.clone());
+            }
+        }
+        flags.join(" ").replace(['\n', '\r'], " ")
+    }
+
     pub fn abs_file(&self) -> PathBuf {
         match self.file.is_absolute() {
             true => self.file.clone(),
@@ -148,26 +163,6 @@ fn build_link_commands(mut v: Vec<Rc<CompileCmd>>) -> Result<Vec<LinkCmd>, Error
     Ok(res)
 }
 
-/// some build scripts repeatedly compile the same input file with different
-/// command line flags thus creating multiple outputs. We remove any duplicates
-/// in the order we see them and warn the user.
-fn filter_duplicate_cmds(v: Vec<Rc<CompileCmd>>) -> Vec<Rc<CompileCmd>> {
-    let mut seen = HashSet::new();
-    let mut cmds = vec![];
-
-    for cmd in v {
-        let absf = cmd.abs_file();
-        if seen.contains(&absf) {
-            warn!("Skipping duplicate compilation cmd for {}", absf.display());
-            continue;
-        }
-        seen.insert(absf);
-        cmds.push(cmd)
-    }
-
-    cmds
-}
-
 /// Read `compile_commands` file, optionally ignore any entries not matching
 /// `filter`, and filter out any .S files since they're likely assembly files.
 pub fn get_compile_commands(
@@ -198,13 +193,5 @@ pub fn get_compile_commands(
         })
         .collect::<Vec<Rc<CompileCmd>>>();
 
-    let mut lcmds = build_link_commands(v)?;
-
-    for lcmd in &mut lcmds {
-        let inputs = std::mem::take(&mut lcmd.cmd_inputs);
-        let inputs = filter_duplicate_cmds(inputs);
-        lcmd.cmd_inputs = inputs;
-    }
-
-    Ok(lcmds)
+    build_link_commands(v)
 }

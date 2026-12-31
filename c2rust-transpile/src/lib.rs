@@ -13,7 +13,7 @@ pub mod rust_ast;
 pub mod translator;
 pub mod with_stmts;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -44,7 +44,7 @@ use std::prelude::v1::Vec;
 type PragmaVec = Vec<(&'static str, Vec<&'static str>)>;
 type PragmaSet = indexmap::IndexSet<(&'static str, &'static str)>;
 type CrateSet = indexmap::IndexSet<ExternCrate>;
-type TranspileResult = Result<(PathBuf, PragmaVec, CrateSet), ()>;
+type TranspileResult = Result<Option<(PathBuf, PragmaVec, CrateSet)>, ()>;
 
 #[derive(Default, Debug)]
 pub enum TranslateMacros {
@@ -284,18 +284,16 @@ fn get_module_name(
     file.to_str().map(String::from)
 }
 
-pub fn create_temp_compile_commands(sources: &[PathBuf]) -> (TempDir, PathBuf) {
-    // If we generate the same path here on every run, then we can't run
-    // multiple transpiles in parallel, so we need a unique path. But clang
-    // won't read this file unless it is named exactly "compile_commands.json",
-    // so we can't change the filename. Instead, create a temporary directory
-    // with a unique name, and put the file there.
-    let temp_dir = tempfile::Builder::new()
-        .prefix("c2rust-")
-        .tempdir()
-        .expect("Failed to create temporary directory for compile_commands.json");
-    let temp_path = temp_dir.path().join("compile_commands.json");
+// Clang requires this exact filename, so use a separate directory for each run.
+fn write_temp_compile_commands(cmds: &[CompileCmd]) -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("Failed to create temporary directory");
+    let path = dir.path().join("compile_commands.json");
+    fs::write(&path, serde_json::to_vec(cmds).unwrap())
+        .expect("Failed to write temporary compile_commands.json");
+    (dir, path)
+}
 
+pub fn create_temp_compile_commands(sources: &[PathBuf]) -> (TempDir, PathBuf) {
     let compile_commands: Vec<CompileCmd> = sources
         .iter()
         .map(|source_file| {
@@ -315,12 +313,7 @@ pub fn create_temp_compile_commands(sources: &[PathBuf]) -> (TempDir, PathBuf) {
         })
         .collect();
 
-    let json_content = serde_json::to_string(&compile_commands).unwrap();
-    let mut file =
-        File::create(&temp_path).expect("Failed to create temporary compile_commands.json");
-    file.write_all(json_content.as_bytes())
-        .expect("Failed to write to temporary compile_commands.json");
-    (temp_dir, temp_path)
+    write_temp_compile_commands(&compile_commands)
 }
 
 /// Main entry point to transpiler. Called from CLI tools with the result of
@@ -389,26 +382,20 @@ pub fn transpile(tcfg: TranspilerConfig, cc_db: &Path, extra_clang_args: &[&str]
             }
         }
 
-        let results = cmds
+        let mut exports = HashMap::new();
+        let paths = cmds
             .iter()
-            .map(|cmd| {
-                transpile_single(
-                    &tcfg,
-                    &cmd.abs_file(),
-                    &ancestor_path,
-                    &build_dir,
-                    cc_db,
-                    &clang_args,
-                )
-            })
-            .collect::<Vec<TranspileResult>>();
+            .map(|cmd| get_output_path(&tcfg, &cmd.abs_file(), &ancestor_path, &build_dir))
+            .collect_vec();
+        let mut taken = paths.iter().cloned().collect();
         let mut modules = vec![];
         let mut modules_skipped = false;
         let mut pragmas = PragmaSet::new();
         let mut crates = CrateSet::new();
-        for res in results {
-            match res {
-                Ok((module, pragma_vec, crate_set)) => {
+        for (cmd, path) in cmds.iter().zip(paths) {
+            match transpile_single(&tcfg, cmd, path, &mut taken, &mut exports, &clang_args) {
+                Ok(None) => continue,
+                Ok(Some((module, pragma_vec, crate_set))) => {
                     modules.push(module);
                     crates.extend(crate_set);
 
@@ -647,13 +634,24 @@ fn run_postprocess(
 /// Transpiles one input C file, writing transpilation output to the filesystem.
 fn transpile_single(
     tcfg: &TranspilerConfig,
-    input_path: &Path,
-    ancestor_path: &Path,
-    build_dir: &Path,
-    cc_db: &Path,
+    cmd: &CompileCmd,
+    mut output_path: PathBuf,
+    taken: &mut HashSet<PathBuf>,
+    exports: &mut HashMap<PathBuf, HashSet<String>>,
     extra_clang_args: &[&str],
 ) -> TranspileResult {
-    let output_path = get_output_path(tcfg, input_path, ancestor_path, build_dir);
+    // Clang looks up the absolute path, even when both database paths are relative.
+    let mut cmd = cmd.clone();
+    cmd.file = cmd.abs_file();
+    let input_path = &cmd.file;
+    let variant = exports.contains_key(input_path);
+    if variant {
+        let stem = output_path.file_stem().unwrap().to_str().unwrap();
+        output_path = (2..)
+            .map(|n| output_path.with_file_name(format!("{stem}_{n}.rs")))
+            .find(|p| !taken.contains(p))
+            .unwrap();
+    }
     if output_path.exists() && !tcfg.overwrite_existing {
         warn!("Skipping existing file {}", output_path.display());
         return Err(());
@@ -672,14 +670,26 @@ fn transpile_single(
         println!("Additional Clang arguments: {}", extra_clang_args.join(" "));
     }
 
-    // Extract the untyped AST from the CBOR file
+    let skip = |reason: &str| {
+        let path = input_path.display();
+        match &cmd.output {
+            Some(out) => warn!("Skipping compilation cmd for {path} ({out}): {reason}"),
+            None => warn!("Skipping compilation cmd for {path}: {reason}"),
+        }
+        Ok(None)
+    };
+
+    // ClangTool runs every command for a path. The exporter keeps only the last
+    // AST and preprocessed text, so give Clang just this entry.
+    let (_dir, cc_db) = write_temp_compile_commands(std::slice::from_ref(&cmd));
     let (untyped_context, preprocessed_source) = match ast_exporter::get_untyped_ast(
         input_path,
-        cc_db,
+        &cc_db,
         extra_clang_args,
         tcfg.debug_ast_exporter,
         tcfg.emit_c_decl_map,
     ) {
+        Err(e) if variant => return skip(&e.to_string()),
         Err(e) => {
             warn!(
                 "Error: {}. Skipping {}; is it well-formed C?",
@@ -716,6 +726,20 @@ fn transpile_single(
         println!("Pretty-printed Clang AST");
         println!("{:#?}", Printer::new(io::stdout()).print(&typed_context));
     }
+
+    let previous = exports.entry(input_path.clone()).or_default();
+    let mut symbols = typed_context
+        .c_decls_top
+        .iter()
+        .filter_map(|&id| typed_context[id].kind.exported_name())
+        .peekable();
+    if variant && symbols.peek().is_none() {
+        return skip("no exported symbols");
+    }
+    if let Some(name) = symbols.clone().find(|s| previous.contains(*s)) {
+        return skip(&format!("an earlier command already exports `{name}`"));
+    }
+    previous.extend(symbols.map(str::to_owned));
 
     // Extract preprocessed text for each function definition so the C decl
     // map can carry it alongside the original source snippet.
@@ -759,6 +783,14 @@ fn transpile_single(
         ),
     };
 
+    if variant {
+        taken.insert(output_path.clone());
+        // Module doc comments survive c2rust-refactor.
+        let flags = cmd.defines();
+        if !flags.is_empty() {
+            writeln!(file, "//! Compile flags: {flags}").unwrap();
+        }
+    }
     match file.write_all(translated_string.as_bytes()) {
         Ok(()) => (),
         Err(e) => panic!(
@@ -772,7 +804,7 @@ fn transpile_single(
         rustfmt(&output_path).edition(tcfg.edition).run();
     }
 
-    Ok((output_path, pragmas, crates))
+    Ok(Some((output_path, pragmas, crates)))
 }
 
 fn get_output_path(

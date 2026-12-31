@@ -507,6 +507,7 @@ dependencies = [
  "serde_bytes",
  "serde_derive",
  "serde_json",
+ "shlex",
  "smallvec",
  "strum",
  "strum_macros",
