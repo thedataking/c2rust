@@ -760,3 +760,47 @@ fn test_c_decls_nh() {
     let c_path = Path::new("tests/c_decls_snapshots/nh.c");
     transpile_with_c_decl_map_snapshot(c_path);
 }
+
+#[test]
+fn test_c_decls_functions() {
+    let c_path = Path::new("tests/c_decls_snapshots/functions.c");
+    let transpile = |reorganize| {
+        let mut cfg = config(Edition2021);
+        cfg.reorganize_definitions = reorganize;
+        cfg.disable_refactoring = true;
+        compile_and_transpile_file(c_path, cfg, &[]);
+        let json = fs::read_to_string(c_path.with_extension("c_decls.json")).unwrap();
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()
+    };
+
+    let mut flat = transpile(false);
+    let mut organized = transpile(true);
+    // Reorganizing changes only the header function's path.
+    let defs = flat["definitions"].as_object_mut().unwrap();
+    let header = defs.remove("from_header").unwrap();
+    defs.insert("hdr_h::from_header".into(), header);
+    assert_eq!(flat, organized);
+
+    let path = &mut organized["definitions"]["hdr_h::from_header"]["c_file"];
+    let header = c_path.with_file_name("hdr.h");
+    assert_eq!(*path, header.canonicalize().unwrap().to_str().unwrap());
+    *path = serde_json::json!(header);
+    insta::assert_json_snapshot!("c_decls@functions.c", organized);
+}
+
+/// Asking for the map must not change the generated Rust. Both headers want to be `util_h`.
+#[test]
+fn test_c_decls_keep_module_names() {
+    let c_path = Path::new("tests/c_decls_snapshots/same_header_name.c");
+    let transpile = |emit_c_decl_map| {
+        let mut cfg = config(Edition2021);
+        cfg.reorganize_definitions = true;
+        cfg.disable_refactoring = true;
+        cfg.emit_c_decl_map = emit_c_decl_map;
+        compile_and_transpile_file(c_path, cfg, &[]);
+        fs::read_to_string(c_path.with_extension("rs")).unwrap()
+    };
+    let rust = transpile(false);
+    assert!(rust.contains("mod util_h") && rust.contains("mod b_util_h"));
+    assert_eq!(rust, transpile(true));
+}

@@ -2205,6 +2205,13 @@ class TranslateASTVisitor final
         // We prefer non-implicit decls for their type information.
         auto functionType = paramsFD->getType();
         auto span = paramsFD->getSourceRange();
+        // getLocForEndOfToken fails inside a macro expansion, e.g. at the
+        // first closing brace of a macro that defines several functions.
+        // Use the final token of the invocation, keeping the original start.
+        if (body && span.getEnd().isMacroID()) {
+            auto &manager = Context->getSourceManager();
+            span.setEnd(manager.getExpansionRange(span.getEnd()).getEnd());
+        }
         encode_entry(
             FD, TagFunctionDecl, span, childIds, functionType,
             [this, FD](CborEncoder *array) {

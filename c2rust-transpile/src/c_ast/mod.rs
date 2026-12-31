@@ -401,14 +401,10 @@ impl TypedAstContext {
         }
     }
 
-    /// Construct a map from top-level decls in the main file to their source ranges.
+    /// Source ranges for main-file declarations and function definitions in included files.
     pub fn top_decl_locs(&self) -> IndexMap<CDeclId, CDeclSrcRange> {
         let mut name_loc_map = IndexMap::new();
-        let mut prev_end_loc = SrcLoc {
-            fileid: 0,
-            line: 0,
-            column: 0,
-        };
+        let mut previous: Option<CDeclSrcRange> = None;
         // Sort decls by source location so we can reason about the possibly comment-containing gaps
         // between them.
         let mut decls_sorted = self.c_decls_top.clone();
@@ -432,14 +428,17 @@ impl TypedAstContext {
                 continue;
             }
 
-            // If encountering a new file, reset end of last top-level decl.
-            if prev_end_loc.fileid != begin_loc.fileid {
-                prev_end_loc = SrcLoc {
+            // Functions from one macro invocation can appear in any order
+            // (e.g. due to forward declarations). Share the leading comments too.
+            let prev_end_loc = match previous {
+                Some(prev) if prev.end == end_loc => prev.earliest_begin,
+                Some(prev) if prev.end.fileid == begin_loc.fileid => prev.end,
+                _ => SrcLoc {
                     fileid: begin_loc.fileid,
                     line: 1,
                     column: 1,
-                }
-            }
+                },
+            };
 
             // This definition ends before the previous one does, i.e. it is nested.
             // This does not generally occur for regular definitions, e.g. variables within
@@ -471,29 +470,29 @@ impl TypedAstContext {
             }
 
             // End of the previous decl is the start of comments pertaining to the current one.
-            let earliest_begin_loc = if is_nested { begin_loc } else { prev_end_loc };
-
-            // Include only decls from the main file.
-            if self.c_decls_top.contains(decl_id)
-                && self.get_source_path(decl) == Some(&self.main_file)
-            {
+            let earliest_begin = if is_nested { begin_loc } else { prev_end_loc };
+            let entry = CDeclSrcRange {
+                earliest_begin,
                 // For multiple decls, e.g. `int a, b;`, `begin_loc` is shared, in which case it is
-                // earlier than `earliest_begin_loc` for decls after the first; to maintain their
-                // relative order we must either move `earliest_begin_loc` earlier or move
+                // earlier than `earliest_begin` for decls after the first; to maintain their
+                // relative order we must either move `earliest_begin` earlier or move
                 // `begin_loc` later.
                 // For now, we move `begin_loc` later, so that the range used by each variable from
                 // a multiple decl does not overlap the others. If other tooling would benefit more
                 // from maximal but overlapping ranges, we could go the other way.
-                let begin_loc = begin_loc.max(earliest_begin_loc);
-                let entry = CDeclSrcRange {
-                    earliest_begin: earliest_begin_loc,
-                    strict_begin: begin_loc,
-                    end: end_loc,
-                };
+                strict_begin: begin_loc.max(earliest_begin),
+                end: end_loc,
+            };
+            let body = match decl.kind {
+                CDeclKind::Function { body, .. } => body,
+                _ => None,
+            };
+            if body.is_some() || self.get_source_path(decl) == Some(&self.main_file) {
                 name_loc_map.insert(*decl_id, entry);
             }
+
             if !is_nested {
-                prev_end_loc = end_loc;
+                previous = Some(entry);
             }
         }
         name_loc_map

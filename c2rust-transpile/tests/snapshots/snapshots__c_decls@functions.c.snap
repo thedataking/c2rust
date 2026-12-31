@@ -1,0 +1,39 @@
+---
+source: c2rust-transpile/tests/snapshots.rs
+expression: organized
+---
+{
+  "definitions": {
+    "dec": {
+      "decl_line": 1,
+      "definition": "// Both functions come from this invocation.\nDEF2(inc, dec)",
+      "preprocessed_definition": "// Both functions come from this invocation.\nDEF2(inc, dec)"
+    },
+    "hdr_h::from_header": {
+      "c_file": "tests/c_decls_snapshots/hdr.h",
+      "decl_line": 1,
+      "definition": "// Double the argument.\nstatic inline int from_header(int x) { return x * 2; }",
+      "preprocessed_definition": null
+    },
+    "inc": {
+      "decl_line": 1,
+      "definition": "// Both functions come from this invocation.\nDEF2(inc, dec)",
+      "preprocessed_definition": "// Both functions come from this invocation.\nDEF2(inc, dec)"
+    },
+    "one": {
+      "decl_line": 4,
+      "definition": "// The macro goes on after the function, up to the semicolon at each use.\n#define DEF(name) int name(void) { return 1; } extern int unused\n\n// Comment for one.\nDEF(one);",
+      "preprocessed_definition": "// The macro goes on after the function, up to the semicolon at each use.\n#define DEF(name) int name(void) { return 1; } extern int unused\n\n// Comment for one.\nDEF(one);"
+    },
+    "r#use": {
+      "decl_line": 0,
+      "definition": "int use(int x) { return inc(x) + dec(x) + from_header(x); }",
+      "preprocessed_definition": "int use(int x) { return inc(x) + dec(x) + from_header(x); }"
+    },
+    "two": {
+      "decl_line": 1,
+      "definition": "// Comment for two.\nDEF(two);",
+      "preprocessed_definition": "// Comment for two.\nDEF(two);"
+    }
+  }
+}

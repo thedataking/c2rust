@@ -387,49 +387,30 @@ pub fn emit_c_decl_map(
     decl_source_ranges: IndexMap<CDeclId, CDeclSrcRange>,
     preprocessed_definitions: &IndexMap<CDeclId, String>,
 ) -> DeclMap {
-    let mut path_to_c_source_range: IndexMap<&Ident, _> = Default::default();
-    for (decl, source_range) in decl_source_ranges {
-        match converted_decls.get(&decl) {
-            Some(ConvertedDecl::ForeignItem(item)) => {
-                let ident = foreign_item_ident_vis(item).unwrap().0;
-                path_to_c_source_range.insert(ident, (decl, source_range));
-            }
-            Some(ConvertedDecl::Item(item)) => {
-                let ident = item_ident(item).unwrap();
-                path_to_c_source_range.insert(ident, (decl, source_range));
-            }
-            Some(ConvertedDecl::Items(items)) => {
-                for item in items {
-                    let ident = item_ident(item).unwrap();
-                    path_to_c_source_range.insert(ident, (decl, source_range));
-                }
-            }
-            Some(ConvertedDecl::NoItem) => {}
-            None => log::debug!(
-                "no converted form to add to C decl map for top-level decl {decl:?}: {:?}!",
-                t.ast_context.get_decl(&decl)
-            ),
-        }
-    }
-
-    let file_content = std::fs::read(t.ast_context.get_file_path(t.main_file).unwrap()).unwrap();
-    let line_end_offsets = //memchr::memchr_iter(file_content, '\n')
-                file_content.iter().positions(|c| *c == b'\n')
-                .collect::<Vec<_>>();
-
-    let byte_offset_of = |loc| src_loc_to_byte_offset(&line_end_offsets, loc);
-
     // Slice into the source file, fixing up the ends to account for Clang AST quirks.
     // Also returns the line within the slice where the decl itself (`mid`) begins.
-    let slice_decl_with_fixups = |begin: SrcLoc, mid: SrcLoc, end: SrcLoc| -> (&[u8], usize) {
-        assert!(begin.line <= mid.line, "{} <= {}", begin.line, mid.line);
-        assert!(mid.line <= end.line, "{} <= {}", mid.line, end.line);
+    fn slice_decl_with_fixups<'a>(
+        file_content: &'a [u8],
+        line_end_offsets: &[usize],
+        range: CDeclSrcRange,
+    ) -> Option<(&'a [u8], usize)> {
+        let CDeclSrcRange {
+            earliest_begin: begin,
+            strict_begin: mid,
+            end,
+        } = range;
+        let byte_offset_of = |loc| src_loc_to_byte_offset(line_end_offsets, loc);
+        // Presumed locations (e.g. after #line) may be outside the source file.
+        if begin.line == 0 || end.line as usize > line_end_offsets.len() + 1 {
+            return None;
+        }
 
         let mut begin_offset = byte_offset_of(begin);
         let mid_offset = byte_offset_of(mid);
         let mut end_offset = byte_offset_of(end);
-        assert!(begin_offset <= mid_offset);
-        assert!(mid_offset <= end_offset);
+        if begin_offset > mid_offset || mid_offset > end_offset || end_offset > file_content.len() {
+            return None;
+        }
 
         // Remove any preceding lines prior to a final #else/#elif/#endif, as long as
         // we don't see a different preprocessor directive first. This avoids us
@@ -474,7 +455,9 @@ pub fn emit_c_decl_map(
             begin_offset += 1;
         }
 
-        assert!(begin_offset <= end_offset);
+        if begin_offset >= end_offset {
+            return None;
+        }
 
         // Extend to include a single trailing semicolon or comma if this decl is not a block
         // (e.g., a variable declaration).
@@ -491,23 +474,88 @@ pub fn emit_c_decl_map(
             .filter(|&&c| c == b'\n')
             .count();
 
-        (&file_content[begin_offset..end_offset], decl_line)
+        Some((&file_content[begin_offset..end_offset], decl_line))
+    }
+
+    let main_file = t.ast_context.get_file_path(t.main_file);
+    let item_path = |path: Option<&Path>, ident: &Ident| {
+        if t.tcfg.reorganize_definitions && path != main_file {
+            let module = clean_path(&t.mod_names, path);
+            format!("{module}::{ident}")
+        } else {
+            ident.to_string()
+        }
     };
 
-    let definitions = path_to_c_source_range
-        .into_iter()
-        .map(|(ident, (decl_id, range))| {
-            let path = ident.to_string();
-            let (c_src, decl_line) =
-                slice_decl_with_fixups(range.earliest_begin, range.strict_begin, range.end);
-            let c_src = std::str::from_utf8(c_src).unwrap();
-            (path, CDeclMapDefinition {
-                definition: c_src.to_owned(),
+    let mut definitions = IndexMap::new();
+    let mut files = HashMap::new();
+    for (id, range) in decl_source_ranges {
+        let idents: Vec<&Ident> = match converted_decls.get(&id) {
+            None | Some(ConvertedDecl::NoItem) => continue,
+            Some(ConvertedDecl::ForeignItem(item)) => vec![foreign_item_ident_vis(item).unwrap().0],
+            Some(ConvertedDecl::Item(item)) => vec![item_ident(item).unwrap()],
+            Some(ConvertedDecl::Items(items)) => {
+                items.iter().map(|item| item_ident(item).unwrap()).collect()
+            }
+        };
+        let Some(path) = t.ast_context.get_source_path(&t.ast_context[id]) else {
+            continue;
+        };
+        let Some((bytes, newlines)) = files.entry(path).or_insert_with(|| {
+            let bytes = std::fs::read(path)
+                .inspect_err(|e| warn!("cannot read {} for C declaration map: {e}", path.display()))
+                .ok()?;
+            if Some(path) != main_file
+                && bytes
+                    .split(|&byte| byte == b'\n')
+                    .any(|line| preprocessor_directive(line) == Some(b"line"))
+            {
+                warn!(
+                    "cannot map declarations in {}: #line directives are not supported",
+                    path.display()
+                );
+                return None;
+            }
+            let newlines = bytes.iter().positions(|c| *c == b'\n').collect_vec();
+            Some((bytes, newlines))
+        }) else {
+            continue;
+        };
+        let Some((text, decl_line)) = slice_decl_with_fixups(bytes, newlines, range) else {
+            warn!(
+                "invalid C declaration range at {}",
+                t.ast_context.loc_to_string(range.strict_begin)
+            );
+            continue;
+        };
+        for ident in idents {
+            let key = item_path(Some(path), ident);
+            let definition = CDeclMapDefinition {
+                definition: String::from_utf8_lossy(text).into_owned(),
                 decl_line,
-                preprocessed_definition: preprocessed_definitions.get(&decl_id).cloned(),
-            })
-        })
-        .collect();
+                preprocessed_definition: preprocessed_definitions.get(&id).cloned(),
+                c_file: (Some(path) != main_file).then(|| path.to_owned()),
+            };
+            definitions.insert(key, definition);
+        }
+    }
+
+    // Check the functions actually emitted, including those without a source range.
+    for &id in &t.ast_context.c_decls_top {
+        let Some(ConvertedDecl::Item(item)) = converted_decls.get(&id) else {
+            continue;
+        };
+        let Item::Fn(function) = item.as_ref() else {
+            continue;
+        };
+        let key = item_path(
+            t.ast_context.get_source_path(&t.ast_context[id]),
+            &function.sig.ident,
+        );
+        if !definitions.contains_key(&key) {
+            warn!("no C declaration map entry for emitted function `{key}`");
+        }
+    }
     DeclMap { definitions }
 }
 
@@ -584,7 +632,8 @@ pub fn collect_preprocessed_definitions(
         }
     }
 
-    let decl_spans = ast_context.top_decl_locs();
+    let mut decl_spans = ast_context.top_decl_locs();
+    decl_spans.retain(|&id, _| ast_context.get_source_path(&ast_context[id]) == Some(main_file));
 
     decl_spans
         .iter()
@@ -613,9 +662,11 @@ pub fn collect_preprocessed_definitions(
             // neighbor's text and comments. Skip it and let the raw definition
             // stand in. Decls nested on interior lines (e.g. a `#define` in the
             // body) are fine, since preprocessing still cleans the rest.
-            let shares_line = decl_spans.iter().any(|(&other_id, other)| {
+            // Functions from the same invocation have the same end and can
+            // share the preprocessed text as well.
+            let shares_line = decl_spans.values().any(|other| {
                 let covers = |line| other.strict_begin.line <= line && line <= other.end.line;
-                other_id != decl_id && (covers(begin_line) || covers(end_line))
+                other.end != range.end && (covers(begin_line) || covers(end_line))
             });
             if shares_line {
                 warn!("skipping preprocessed text for `{name}`: shares a source line with another definition");
@@ -666,6 +717,8 @@ struct CDeclMapDefinition {
     /// 0-based line within `definition` where the decl itself begins.
     decl_line: usize,
     preprocessed_definition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    c_file: Option<PathBuf>,
 }
 
 pub fn translate(
@@ -825,7 +878,7 @@ pub fn translate(
         // Export top-level value declarations.
         // We do this in a conversion pass and then an insertion pass
         // so that the conversion order can differ from the order they're emitted in.
-        let mut converted_decls = t
+        let converted_decls = t
             .ast_context
             .c_decls_top
             .iter()
@@ -876,18 +929,14 @@ pub fn translate(
             })
             .collect::<HashMap<_, _>>();
 
-        // Generate a map from Rust items to the source code of their C declarations.
-        let decl_map = decl_source_ranges
-            .map(|ranges| emit_c_decl_map(&t, &converted_decls, ranges, preprocessed_definitions));
-
         t.ast_context.sort_top_decls_for_emitting();
 
         for top_id in &t.ast_context.c_decls_top {
             let decl = t.ast_context.get_decl(top_id).unwrap();
             let decl_file_id = t.ast_context.file_id(decl);
             // TODO use `let else` when it stabilizes.
-            let converted_decl = match converted_decls.remove(top_id) {
-                Some(converted) => converted,
+            let converted_decl = match converted_decls.get(top_id) {
+                Some(converted) => converted.clone(),
                 None => continue,
             };
 
@@ -961,6 +1010,11 @@ pub fn translate(
                 mod_items.push(submodule);
             }
         }
+
+        // Generate a map from Rust items to the source code of their C declarations.
+        // This looks up module names, so it has to come after the submodules have claimed theirs.
+        let decl_map = decl_source_ranges
+            .map(|ranges| emit_c_decl_map(&t, &converted_decls, ranges, preprocessed_definitions));
 
         // Main file item store
         let (items, foreign_items, uses) = t.items.borrow_mut()[&t.main_file].drain();
@@ -1425,7 +1479,7 @@ pub(crate) fn unparen(expr: &Expr) -> &Expr {
 /// Declarations can be converted into a normal item, or into a foreign item.
 /// Foreign items are called out specially because we'll combine all of them
 /// into a single extern block at the end of translation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ConvertedDecl {
     /// [`ForeignItem`] is large (472 bytes), so [`Box`] it.
     ForeignItem(Box<ForeignItem>), // would be 472 bytes
