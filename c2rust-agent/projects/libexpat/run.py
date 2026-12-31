@@ -3,25 +3,20 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
-
-from corpora import TARGETS, inputs
 
 from c2rust_agent.build import (
     HERE,
     WORK,
-    arguments,
     cmake,
     compile_fuzzer,
-    link,
-    locked_build,
     objects,
-    source,
-    translate,
 )
-from c2rust_agent.compare import compare, run
+from c2rust_agent.compare import run
+from projects.libexpat.corpora import TARGETS, inputs
 
 PROJECT = Path(__file__).resolve().parent
+REPO = "libexpat/libexpat"
+ARCHIVES = [WORK / "downloads" / f"expat-{name}/public.zip" for name in TARGETS]
 REVISION = "fcdb953df4be9088f9e07ed513364329639e2a06"
 
 
@@ -42,21 +37,8 @@ def expand_includes(build, rows):
     row["file"] = str(path)
 
 
-def main():
-    parser = arguments()
-    suite = parser.add_mutually_exclusive_group()
-    suite.add_argument("--all", action="store_true", help="run both entire corpora")
-    suite.add_argument(
-        "--internal", action="store_true", help="only XML_TESTING runtests"
-    )
-    args = parser.parse_args()
-    name = "libexpat-internal" if args.internal else "libexpat"
-    with locked_build(WORK / "compare" / name) as build:
-        compare_expat(args, build)
-
-
-def compare_expat(args, build):
-    src = source("libexpat/libexpat", REVISION) / "expat"
+def prepare(src, build, args):
+    src = src / "expat"
     db = cmake(
         src,
         build,
@@ -76,7 +58,9 @@ def compare_expat(args, build):
             raise SystemExit("missing XML_TESTING compilation commands")
         library = build / "libinternal.a"
         subprocess.run(
-            ["ar", "rcs", library, *(r["output"] for r in rows)], timeout=30, check=True
+            ["ar", "rcs", library, *(build / r["output"] for r in rows)],
+            timeout=30,
+            check=True,
         )
     else:
         rows = objects(db, "expat")
@@ -84,7 +68,7 @@ def compare_expat(args, build):
     # selected archive instead so the Rust version is actually tested.
     programs = {
         name: [
-            r["output"]
+            build / r["output"]
             for r in objects(db, name)
             if Path(r["file"]).parent != src / "lib"
         ]
@@ -92,16 +76,8 @@ def compare_expat(args, build):
     }
     if args.refactored:
         expand_includes(build, rows)
-    crate = args.rust or translate(build, rows, args.refactored)
     if args.internal:
-        link(build, library, programs, crate)
-        compare(
-            build,
-            ["internal"],
-            lambda d, _: run(d / "runtests", timeout=180),
-            PROJECT / "exclude",
-        )
-        return
+        return rows, library, programs
     driver = compile_fuzzer(build, HERE / "fuzz.c", [])
     for name in TARGETS:
         obj = compile_fuzzer(
@@ -114,17 +90,24 @@ def compare_expat(args, build):
             PROJECT / "trace.h",
         )
         programs[name] = [driver, obj]
-    link(build, library, programs, crate)
+    return rows, library, programs
 
-    def execute(bin_dir, name):
+
+def cases(src, work, programs, args):
+    if args.internal:
+        return ["internal"], lambda d, _, env: run(d / "runtests", timeout=180, env=env)
+    files = inputs(ARCHIVES, work, args.all, args.command == "check")
+
+    async def execute(bin_dir, name, env):
         if name == "runtests":
-            return run(bin_dir / name, timeout=120)
+            return await run(bin_dir / name, timeout=120, env=env)
         if name == "test_xmlwf.py":
-            env = dict(
-                os.environ, TMPDIR=str(build), PATH=f"{bin_dir}:{os.environ['PATH']}"
-            )
-            out, err = run(
-                sys.executable, PROJECT / "xmlwf.py", src / "tests" / name, env=env
+            env = dict(env, TMPDIR=str(work), PATH=f"{bin_dir}:{os.environ['PATH']}")
+            out, err = await run(
+                sys.executable,
+                PROJECT / "xmlwf.py",
+                src / "expat/tests" / name,
+                env=env,
             )
             # The banner contains shutil.which("xmlwf") and unittest prints time.
             out = out.replace(os.fsencode(bin_dir / "xmlwf"), b"xmlwf")
@@ -132,14 +115,14 @@ def compare_expat(args, build):
             return out, err
         # Allow posix_spawn on Python 3.12. Forking a large process while
         # other threads drain long callback traces can stall the readers.
-        return run(bin_dir / name.split("/")[0], files[name], close_fds=False)
-
-    with TemporaryDirectory(dir=build) as tmp:
-        files = inputs(WORK / "downloads", Path(tmp), args.all)
-        compare(
-            build, ["runtests", "test_xmlwf.py", *files], execute, PROJECT / "exclude"
+        return await run(
+            bin_dir / name.split("/")[0], files[name], close_fds=False, env=env
         )
+
+    return ["runtests", "test_xmlwf.py", *files], execute
 
 
 if __name__ == "__main__":
-    main()
+    from c2rust_agent.__main__ import main
+
+    main(["compare", PROJECT.name, *sys.argv[1:]])

@@ -7,11 +7,12 @@ BASE = "https://storage.googleapis.com/expat-backup.clusterfuzz-external.appspot
 TARGETS = ("parse", "parsebuffer")
 
 
-def inputs(downloads: Path, work: Path, full: bool):
+def inputs(archives: list[Path], work: Path, full: bool, offline: bool):
     cases = {}
-    for target in TARGETS:
-        archive = downloads / f"expat-{target}/public.zip"
+    for target, archive in zip(TARGETS, archives, strict=True):
         if not archive.exists():
+            if offline:
+                raise SystemExit(f"missing corpus {archive}")
             archive.parent.mkdir(parents=True, exist_ok=True)
             url = f"{BASE}/corpus/libFuzzer/expat_xml_{target}_fuzzer_UTF-8/public.zip"
             with (
@@ -26,7 +27,7 @@ def inputs(downloads: Path, work: Path, full: bool):
         with ZipFile(archive) as z:
             names = sorted(n for n in z.namelist() if not n.endswith("/"))
             if not names:
-                raise ValueError(f"empty corpus {archive}")
+                raise SystemExit(f"empty corpus {archive}")
             for i, name in enumerate(names):
                 if full or i < 512 or name.startswith("regressions/"):
                     # Use the path sanitized by zipfile, never the raw member name.

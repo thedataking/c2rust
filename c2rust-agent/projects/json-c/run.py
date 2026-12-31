@@ -1,4 +1,3 @@
-import os
 import shutil
 import subprocess
 import sys
@@ -7,19 +6,14 @@ from tempfile import TemporaryDirectory
 
 from c2rust_agent.build import (
     HERE,
-    WORK,
-    arguments,
     cmake,
     compile_fuzzer,
-    link,
-    locked_build,
     objects,
-    source,
-    translate,
 )
-from c2rust_agent.compare import compare, run
+from c2rust_agent.compare import run
 
 PROJECT = Path(__file__).resolve().parent
+REPO = "json-c/json-c"
 REVISION = "c378624bcd0beb4b47ff4869c954f6603e9963e0"
 FORMATS = ("plain", "spaced", "pretty", "spaced pretty", "spaced pretty pretty_tab")
 
@@ -56,18 +50,10 @@ CLI = {
 }
 
 
-def main():
-    args = arguments().parse_args()
-    with locked_build(WORK / "compare/json-c") as build:
-        compare_json(args, build)
-
-
-def compare_json(args, build):
-    src = source("json-c/json-c", REVISION)
+def prepare(src, build, args):
     db = cmake(
         src, build, "-DBUILD_SHARED_LIBS=OFF", "-DDISABLE_WERROR=ON", "-DBUILD_APPS=ON"
     )
-    crate = args.rust or translate(build, objects(db, "json-c"), args.refactored)
 
     # Check upstream's fixtures too, including the shell-only tests. Replay
     # the C programs directly below because .test merges stdout and stderr.
@@ -83,14 +69,34 @@ def compare_json(args, build):
     if suite.returncode:
         raise SystemExit(suite.stdout + suite.stderr)
     print("C tests passed")
-    tests = src / "tests"
     programs = {}
     for row in db:
         if "/json-c.dir/" not in row["output"]:
             target = Path(row["output"]).parent.stem
-            programs.setdefault(target, []).append(row["output"])
+            programs.setdefault(target, []).append(build / row["output"])
+    driver = compile_fuzzer(build, HERE / "fuzz.c", [])
+    fuzzers = sorted((src / "fuzz").glob("*_fuzzer.cc"))
+    if len(fuzzers) != 4:
+        raise SystemExit("expected four json-c fuzz targets")
+    for fuzzer in fuzzers:
+        name = fuzzer.stem
+        programs[name] = [
+            driver,
+            compile_fuzzer(
+                build, fuzzer, [build, src], "-include", PROJECT / "trace.h"
+            ),
+        ]
+    return objects(db, "json-c"), build / "libjson-c.a", programs
+
+
+def cases(src, work, programs, args):
+    tests = src / "tests"
+    for seed, data in SEEDS.items():
+        (work / f"{seed}.seed").write_bytes(data)
     cases = {}
     for name in programs:
+        if name.endswith("_fuzzer"):
+            continue
         if name.endswith("Formatted"):
             for flags in FORMATS:
                 cases[name + "_" + flags.replace(" ", "_")] = [name, *flags.split()]
@@ -109,43 +115,31 @@ def compare_json(args, build):
             f"test cases disagree with upstream fixtures: {sorted(missing)}"
         )
 
-    driver = compile_fuzzer(build, HERE / "fuzz.c", [])
-    for seed, data in SEEDS.items():
-        (build / f"{seed}.seed").write_bytes(data)
-    fuzzers = sorted((src / "fuzz").glob("*_fuzzer.cc"))
-    if len(fuzzers) != 4:
-        raise SystemExit("expected four json-c fuzz targets")
-    for fuzzer in fuzzers:
-        name = fuzzer.stem
-        programs[name] = [
-            driver,
-            compile_fuzzer(
-                build, fuzzer, [build, src], "-include", PROJECT / "trace.h"
-            ),
-        ]
-        for seed in SEEDS:
-            cases[f"{name}/{seed}"] = [name, build / f"{seed}.seed"]
-    link(build, build / "libjson-c.a", programs, crate)
+    for name in programs:
+        if name.endswith("_fuzzer"):
+            for seed in SEEDS:
+                cases[f"{name}/{seed}"] = [name, work / f"{seed}.seed"]
 
-    def execute(bin_dir, name):
+    async def execute(bin_dir, name, env):
         if name in CLI:
             flags, data, expected = CLI[name]
             cmd = [bin_dir / "json_parse", *flags.split(), "-"]
             if data is None:
                 cmd = ["sh", "-c", 'exec "$@" <&-', "sh", *cmd]
-            return run(*cmd, input=data, expected=expected)
+            return await run(*cmd, input=data, expected=expected, env=env)
         exe, *params = cases[name]
         if "/" in name:
-            return run(bin_dir / exe, *params)
-        with TemporaryDirectory(dir=build) as tmp:
+            return await run(bin_dir / exe, *params, env=env)
+        with TemporaryDirectory(dir=work) as tmp:
             shutil.copy(tests / "valid.json", tmp)
-            env = os.environ.copy()
             if tests in params:
                 env["_JSON_C_STRERROR_ENABLE"] = "1"
-            return run(bin_dir / exe, *params, cwd=tmp, env=env)
+            return await run(bin_dir / exe, *params, cwd=tmp, env=env)
 
-    compare(build, [*cases, *CLI], execute, PROJECT / "exclude")
+    return [*cases, *CLI], execute
 
 
 if __name__ == "__main__":
-    main()
+    from c2rust_agent.__main__ import main
+
+    main(["compare", PROJECT.name, *sys.argv[1:]])

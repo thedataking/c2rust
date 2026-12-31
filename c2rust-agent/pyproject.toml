@@ -2,6 +2,13 @@
 name = "c2rust-agent"
 version = "0.1.0"
 requires-python = ">=3.12"
+dependencies = [
+    "tree-sitter>=0.27.0",
+    "tree-sitter-rust>=0.24.2",
+]
+
+[project.scripts]
+c2rust-agent = "c2rust_agent.__main__:main"
 
 [build-system]
 requires = ["uv_build>=0.9,<1"]

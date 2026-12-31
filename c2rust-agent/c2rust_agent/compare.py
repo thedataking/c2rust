@@ -1,23 +1,52 @@
-"""Compare each invocation with five independent runs of the C executable."""
+"""Record five agreeing C runs, then check each Rust run against that record."""
 
+import asyncio
+import hashlib
+import os
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 from itertools import batched
 from pathlib import Path
 
 
-def run(*cmd, timeout=30, expected=0, **kwargs):
-    p = subprocess.run(cmd, capture_output=True, timeout=timeout, **kwargs)
-    # Even matching crashes or failed test suites must fail the comparison.
+class Failure(RuntimeError):
+    def __init__(self, kind, message, test=None):
+        super().__init__(message)
+        self.kind = kind
+        self.test = test
+
+
+async def run(*cmd, timeout=30, expected=0, input=None, kind="output", **options):
+    p = subprocess.Popen[bytes](
+        cmd,
+        stdin=subprocess.PIPE if input is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **options,
+    )
+    try:
+        out, err = await asyncio.to_thread(p.communicate, input, timeout=timeout)
+    finally:
+        # asyncio.run cancels outstanding work on the first failed test.
+        if p.returncode is None:
+            p.kill()
+            p.wait()
     if p.returncode != expected:
-        raise RuntimeError(
+        if kind == "compiler":
+            raise Failure(
+                kind, err.decode(errors="replace") or f"{cmd[0]} exited {p.returncode}"
+            )
+        if b"panicked at" in err:
+            panic = err[err.index(b"panicked at") :].splitlines()
+            raise Failure("panic", b"\n".join(panic[:2]).decode(errors="replace"))
+        raise Failure(
+            kind,
             f"{cmd[0]} exited {p.returncode}, expected {expected}, "
-            f"stdout {p.stdout[-400:]!r}, stderr {p.stderr[-400:]!r}"
+            f"stdout {out[:400]!r}, stderr {err[:400]!r}",
         )
-    return p.stdout, p.stderr
+    return out, err
 
 
-def exclusions(path: Path):
+def included(cases, path: Path):
     excluded = {}
     for line in path.read_text().splitlines():
         if not line.strip() or line.startswith("#"):
@@ -26,61 +55,61 @@ def exclusions(path: Path):
         if not reason.strip() or name in excluded:
             raise SystemExit(f"{path}: expected unique input and reason, got {line!r}")
         excluded[name] = reason.strip()
-    return excluded
+    names = [name for name in cases if name not in excluded]
+    for name in sorted(excluded.keys() & set(cases)):
+        print(f"excluded {name} — {excluded[name]}")
+    if not names or len(set(cases)) != len(cases):
+        raise Failure("inputs", "empty comparison or duplicate cases")
+    print(f"{len(cases)} inputs, {len(cases) - len(names)} excluded")
+    return names
 
 
-def difference(expected, actual):
-    for stream, a, b in zip(("stdout", "stderr"), expected, actual, strict=True):
-        if a != b:
-            pos = next(
-                (j for j, (x, y) in enumerate(zip(a, b, strict=False)) if x != y),
-                min(len(a), len(b)),
-            )
-            return (
-                f"{stream} byte {pos}: {a[pos : pos + 100]!r} vs {b[pos : pos + 100]!r}"
-            )
-    return ""
-
-
-def compare(build, cases, execute, exclude):
-    excluded = exclusions(exclude)
-    passed = skipped = failed = 0
-
-    def check(runs):
-        try:
-            expected, *repeats, actual = [f.result() for f in runs]
-            for other in repeats:
-                if diff := difference(expected, other):
-                    return f"C varied: {diff}"
-            return difference(expected, actual)
-        except (RuntimeError, subprocess.TimeoutExpired) as e:
-            return str(e)
-
-    # Run the long test suites concurrently. Bound the number of traces held
-    # in memory even when comparing the full corpora.
-    with ThreadPoolExecutor(8) as pool:
-        for batch in batched(cases, 64):
-            runs = {
-                name: [
-                    pool.submit(execute, build / v, name) for v in ["c"] * 5 + ["rust"]
-                ]
-                for name in batch
-                if name not in excluded
-            }
-            for name in batch:
-                if name in excluded:
-                    print(f"excluded {name} — {excluded[name]}")
-                    skipped += 1
-                elif result := check(runs.pop(name)):
-                    print(f"FAIL {name} — {result}", flush=True)
-                    failed += 1
-                else:
-                    passed += 1
-            if (passed + skipped + failed) % 5120 == 0:
-                print(f"{passed} equal so far", flush=True)
-    print(
-        f"{passed + skipped + failed} inputs, {passed} equal, "
-        f"{skipped} excluded, {failed} failed"
+def difference(stream, c, rust):
+    offset = next(
+        (i for i, (a, b) in enumerate(zip(c, rust, strict=False)) if a != b),
+        min(len(c), len(rust)),
     )
-    if failed or not passed:
-        raise SystemExit(1)
+    return (
+        f"{stream} differs at byte {offset}: "
+        f"C {c[offset : offset + 100]!r}, Rust {rust[offset : offset + 100]!r}"
+    )
+
+
+async def compare(directory, cases, execute, reference=None, profiles=None):
+    slots = asyncio.Semaphore(8)
+    c_dir, results = reference or (None, {})
+    if c_dir and set(results) != set(cases):
+        raise Failure("inputs", "test cases disagree with stored C results")
+
+    async def invoke(i, name):
+        async with slots:
+            env = os.environ.copy()
+            env.pop("LLVM_PROFILE_FILE", None)
+            if profiles:
+                raw = profiles / f"{i}.profraw"
+                env["LLVM_PROFILE_FILE"] = str(raw)
+            try:
+                streams = await execute(directory, name, env)
+                hashes = [hashlib.sha256(s).hexdigest() for s in streams]
+                expected = results.setdefault(name, hashes)
+                if hashes != expected:
+                    j = 0 if hashes[0] != expected[0] else 1
+                    stream = ("stdout", "stderr")[j]
+                    if not c_dir:
+                        raise Failure("output", f"C varied: {stream}")
+                    env.pop("LLVM_PROFILE_FILE", None)
+                    c = await execute(c_dir, name, env)
+                    raise Failure("output", difference(stream, c[j], streams[j]))
+                if profiles and (not raw.is_file() or not raw.stat().st_size):
+                    raise Failure("coverage", "missing profile")
+            except subprocess.TimeoutExpired as e:
+                raise Failure("timeout", f"timed out after {e.timeout}s", name) from e
+            except Failure as e:
+                e.test = name
+                raise
+
+    # Bound task count on full corpora. Only retain digests of large traces.
+    repeats = range(1 if c_dir else 5)
+    for batch in batched(enumerate(cases), 2048):
+        await asyncio.gather(*(invoke(i, n) for i, n in batch for _ in repeats))
+    return directory, results

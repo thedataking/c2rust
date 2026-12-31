@@ -1,26 +1,19 @@
 """Build a C archive, translate its compile commands and relink callers."""
 
-import argparse
+import asyncio
 import fcntl
 import json
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+
+from .compare import Failure, run
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 WORK = HERE.parent / "work"
 TOOLS = ROOT / "target/release"
-
-
-def arguments():
-    parser = argparse.ArgumentParser()
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--rust", type=Path, help="rebuild a copy instead of transpiling")
-    mode.add_argument("--refactored", action="store_true", help="also run both passes")
-    return parser
 
 
 @contextmanager
@@ -35,9 +28,11 @@ def locked_build(build):
         yield build
 
 
-def source(repo, revision):
+def source(repo, revision, *, offline):
     path = WORK / "src" / repo.split("/")[-1]
     if not path.exists():
+        if offline:
+            raise SystemExit(f"missing source checkout {path}")
         subprocess.run(
             [
                 "git",
@@ -63,7 +58,9 @@ def cmake(src, build, *options):
     flags = "-O2"
     if sys.platform == "darwin":
         flags += f' -D_DONT_USE_CTYPE_INLINE_ -I"{HERE / "sdk"}"'
-        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+        sdk = subprocess.check_output(
+            ["xcrun", "--show-sdk-path"], text=True, timeout=10
+        ).strip()
         options = (*options, f"-DCMAKE_OSX_SYSROOT={sdk}")
     with (build / "build.log").open("w") as log:
         for command in [
@@ -160,32 +157,43 @@ def translate(build, rows, refactor):
     return crate
 
 
-def link(build, library, programs, crate):
-    # No incremental cache or Cargo target shared between generated crates.
-    rust = build / "libtranslated.a"
-    subprocess.run(
-        ["rustc", *rustc_args(crate.resolve() / "lib.rs"), "-o", rust],
-        cwd=ROOT,
-        check=True,
-        timeout=120,
+async def compile_rust(crate, build, coverage=False):
+    archive = build / "libtranslated.a"
+    flags = (
+        ["-Cinstrument-coverage", "-Zcoverage-options=branch", "-Cdebug-assertions"]
+        if coverage
+        else []
     )
+    cmd = ["rustc", *rustc_args(crate.resolve() / "lib.rs"), *flags, "-o", archive]
+    await run(*cmd, kind="compiler", cwd=ROOT, timeout=120)
+    return archive
 
-    def link_pair(item):
-        name, objs = item
+
+async def link(directory, library, programs, coverage=False):
+    directory.mkdir(exist_ok=True)
+    flags = []
+    if coverage:
+        # With a C main the linker can discard Rust's profiling runtime.
+        libdir = subprocess.check_output(
+            ["rustc", "--print", "target-libdir"], cwd=ROOT, text=True, timeout=10
+        )
+        runtimes = list(Path(libdir.strip()).glob("libprofiler_builtins-*.rlib"))
+        if len(runtimes) != 1:
+            raise Failure("setup", f"expected one profiler runtime in {libdir.strip()}")
+        prefix = "_" if sys.platform == "darwin" else ""
+        flags = [f"-Wl,-u,{prefix}__llvm_profile_runtime", runtimes[0]]
+
+    slots = asyncio.Semaphore(8)
+
+    async def link_program(name, objs):
         if not objs:
-            raise SystemExit(f"no objects for {name}")
-        for variant, archive in [("c", library), ("rust", rust)]:
-            binary = build / variant / name
-            binary.parent.mkdir(parents=True, exist_ok=True)
-            compiler = "c++" if any(str(o).endswith(".cc.o") for o in objs) else "cc"
-            subprocess.run(
-                [compiler, *objs, archive, "-lm", "-lpthread", "-o", binary],
-                check=True,
-                timeout=30,
-            )
+            raise Failure("setup", f"no objects for {name}")
+        compiler = "c++" if any(str(o).endswith(".cc.o") for o in objs) else "cc"
+        async with slots:
+            args = [*objs, library, *flags, "-lm", "-lpthread", "-o", directory / name]
+            await run(compiler, *args, kind="compiler")
 
-    with ThreadPoolExecutor(8) as pool:
-        list(pool.map(link_pair, programs.items()))
+    await asyncio.gather(*(link_program(n, objs) for n, objs in programs.items()))
 
 
 def compile_fuzzer(build, src, includes, *flags):

@@ -1,14 +1,15 @@
+import asyncio
 import shutil
 import subprocess
 import sys
 
 import pytest
 
-from c2rust_agent.build import link, locked_build, translate
-from c2rust_agent.compare import compare, run
+from c2rust_agent.build import compile_rust, link, locked_build, translate
+from c2rust_agent.compare import Failure, compare, included, run
 
 
-def test_change_in_rust_copy_fails(tmp_path, capsys):
+def test_change_in_rust_copy_fails(tmp_path):
     lib = tmp_path / "answer.c"
     lib.write_text("int answer(void) { return 42; }\n")
     caller = tmp_path / "main.c"
@@ -31,23 +32,27 @@ def test_change_in_rust_copy_fails(tmp_path, capsys):
         }
     ]
     original = translate(tmp_path, rows, False)
-    exclude = tmp_path / "exclude"
-    exclude.touch()
+    programs = {"main": [tmp_path / "main.o"]}
+    asyncio.run(link(tmp_path / "c", tmp_path / "answer.a", programs))
 
-    def check(crate):
-        link(tmp_path, tmp_path / "answer.a", {"main": [tmp_path / "main.o"]}, crate)
-        compare(tmp_path, ["main"], lambda d, n: run(d / n), exclude)
+    def execute(d, name, env):
+        return run(d / name, env=env)
 
-    check(original)
+    expected = asyncio.run(compare(tmp_path / "c", ["main"], execute))
+
+    async def check(crate):
+        await link(tmp_path / "rust", await compile_rust(crate, tmp_path), programs)
+        await compare(tmp_path / "rust", ["main"], execute, expected)
+
+    asyncio.run(check(original))
     copy = shutil.copytree(original, tmp_path / "changed")
     rust = copy / "src/answer.rs"
     text = rust.read_text()
     assert "42" in text
     rust.write_text(text.replace("42", "43"))
-    with pytest.raises(SystemExit) as failure:
-        check(copy)
-    assert failure.value.code == 1
-    assert "FAIL main — stdout" in capsys.readouterr().out
+    with pytest.raises(Failure, match="stdout") as failure:
+        asyncio.run(check(copy))
+    assert failure.value.test == "main"
 
 
 def test_fifth_c_run_must_agree(tmp_path, capsys):
@@ -55,26 +60,27 @@ def test_fifth_c_run_must_agree(tmp_path, capsys):
     exclude.write_text("unstable Known random output\n")
     outputs = iter([b"same"] * 4 + [b"changed"])
 
-    def execute(directory, name):
+    async def execute(directory, name, env):
         assert name == "probe"
         return b"", next(outputs) if directory == tmp_path / "c" else b"same"
 
-    with pytest.raises(SystemExit):
-        compare(tmp_path, ["unstable", "probe"], execute, exclude)
-    output = capsys.readouterr().out
-    assert "C varied: stderr" in output and "1 excluded" in output
+    with pytest.raises(Failure, match="C varied: stderr"):
+        asyncio.run(
+            compare(tmp_path / "c", included(["unstable", "probe"], exclude), execute)
+        )
+    assert "1 excluded" in capsys.readouterr().out
 
 
 def test_unexpected_exit():
     with pytest.raises(RuntimeError, match="exited 7"):
-        run(sys.executable, "-c", "raise SystemExit(7)")
+        asyncio.run(run(sys.executable, "-c", "raise SystemExit(7)"))
 
 
 def test_exclusion_requires_reason(tmp_path):
     exclude = tmp_path / "exclude"
     exclude.write_text("test1\n")
     with pytest.raises(SystemExit, match="reason"):
-        compare(tmp_path, ["test1"], run, exclude)
+        included(["test1"], exclude)
 
 
 def test_clang_errors_are_fatal(tmp_path):
