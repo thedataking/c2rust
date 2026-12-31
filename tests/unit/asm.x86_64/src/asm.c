@@ -75,6 +75,16 @@ int tied_first(int a, int b) {
     return out;
 }
 
+// Writes memory without volatile or a memory clobber.
+int memory_output(void) {
+    long out, mem = 1;
+    asm("mov %2, %1\n\t"
+        "mov $7, %0"
+        : "=&r"(out), "=m"(mem)
+        : "r"(5L));
+    return out + mem;
+}
+
 void entry(const unsigned int buffer_size, int buffer[const])
 {
     int i = 0;
@@ -86,4 +96,5 @@ void entry(const unsigned int buffer_size, int buffer[const])
     buffer[i++] = mul2_2(6);
     buffer[i++] = six();
     buffer[i++] = tied_first(9, 4);
+    buffer[i++] = memory_output();
 }

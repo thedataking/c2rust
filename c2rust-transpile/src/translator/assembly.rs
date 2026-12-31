@@ -1009,8 +1009,10 @@ impl<'c> Translation<'c> {
                 options.push(mk().ident_expr("preserves_flags"));
             }
             if !is_volatile {
-                // Pure cannot be applied if we have no outputs
-                if read_only && (outputs.len() + clobbers.len()) > 0 {
+                // Pure cannot be applied if we have no outputs, and readonly
+                // cannot if an output is in memory
+                let writes_memory = outputs.iter().any(operand_is_mem_only);
+                if read_only && !writes_memory && (outputs.len() + clobbers.len()) > 0 {
                     options.push(mk().ident_expr("pure"));
                     options.push(mk().ident_expr("readonly"));
                 }
