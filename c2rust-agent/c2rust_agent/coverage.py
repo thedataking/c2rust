@@ -1,6 +1,7 @@
 """Run all included callers and combine their Rust coverage regions."""
 
 import json
+import re
 import subprocess
 import sys
 from collections import defaultdict
@@ -8,6 +9,12 @@ from pathlib import Path
 
 from .build import compile_rust, link
 from .compare import Failure, compare
+
+# Lines without a region of their own. They ran if the next line with one did.
+NO_REGION = re.compile(
+    r"(^[^|]*=>|\belse|\bloop|\bunsafe|'\w+:) \{$"  # `} else {`
+    r"|^(static|const) |^[-(\[]*\d[^|]*$"  # a local table and its numbers
+)
 
 
 def llvm(*args):
@@ -59,4 +66,13 @@ def covered_lines(crate, data):
                     )
     if not hit:
         raise Failure("coverage", "no Rust coverage recorded")
-    return {path: lines - missed[path] for path, lines in hit.items()}
+    for path, lines in hit.items():
+        known, ran = lines | missed[path], False
+        source = (crate / path).read_text().split("\n")
+        for n in range(len(source), 0, -1):
+            if n in known:
+                ran = n in lines
+            elif ran and NO_REGION.search(source[n - 1].strip()):
+                lines.add(n)
+        lines -= missed[path]
+    return dict(hit)

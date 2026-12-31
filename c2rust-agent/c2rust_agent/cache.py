@@ -10,8 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .build import HERE, WORK, link, source
-from .compare import compare, included
+from .build import CLANG, HERE, WORK, link, sdk, source
+from .compare import Failure, compare, included
 
 
 def cache_key(project, src):
@@ -31,16 +31,14 @@ def cache_key(project, src):
     )
     files.extend(getattr(project, "ARCHIVES", ()))
     if sys.platform == "darwin":
-        sdk = subprocess.check_output(
-            ["xcrun", "--show-sdk-path"], text=True, timeout=10
-        )
-        files.append(Path(sdk.strip()) / "SDKSettings.json")
+        files.append(Path(sdk()) / "SDKSettings.json")
+    build_system = getattr(project, "BUILD_SYSTEM", "cmake")
     versions = [
         subprocess.check_output([cmd, "--version"], text=True, timeout=10)
-        for cmd in ("cc", "c++", getattr(project, "BUILD_SYSTEM", "cmake"), "ninja")
+        for cmd in ("cc", "c++", CLANG, CLANG + "++", build_system, "ninja")
     ]
     keys = (
-        "CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS SDKROOT DEVELOPER_DIR "
+        "CC CXX CLANG_PATH CFLAGS CXXFLAGS CPPFLAGS LDFLAGS SDKROOT DEVELOPER_DIR "
         "MACOSX_DEPLOYMENT_TARGET LANG TZ CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH "
         "LIBRARY_PATH"
     )
@@ -69,7 +67,7 @@ async def reference(project, src, args, work):
         if not manifest.exists():
             fcntl.flock(lock, fcntl.LOCK_EX)
         if manifest.exists():
-            programs, expected = json.loads(manifest.read_text())
+            programs, instrumented, expected = json.loads(manifest.read_text())
         else:
             if output.exists():
                 shutil.rmtree(output)
@@ -81,7 +79,17 @@ async def reference(project, src, args, work):
         cases = included(cases, project.PROJECT / "exclude")
         if expected is None:
             _, expected = await compare(c, cases, execute)
+            san = output / "sanitized"
+            san.mkdir()
+            _, library, instrumented = project.prepare(src, san, args, sanitize=True)
+            if instrumented.keys() != programs.keys():
+                raise Failure("inputs", "different programs in sanitized build")
+            await link(san / "bin", library, instrumented, sanitize=True)
+            try:
+                await compare(san / "bin", cases, execute, (c, expected), sanitize=True)
+            except Failure as e:
+                raise Failure(e.kind, f"C reference: {e}", e.test) from e
             tmp = manifest.with_suffix(".tmp")
-            tmp.write_text(json.dumps([programs, expected], default=str))
+            tmp.write_text(json.dumps([programs, instrumented, expected], default=str))
             tmp.replace(manifest)
-    return programs, cases, execute, (c, expected)
+    return programs, instrumented, cases, execute, (c, expected)

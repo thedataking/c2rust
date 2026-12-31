@@ -7,12 +7,28 @@ from tempfile import TemporaryDirectory
 from c2rust_agent.build import (
     HERE,
     cmake,
-    compile_fuzzer,
+    compile_caller,
     objects,
 )
 from c2rust_agent.compare import run
 
 PROJECT = Path(__file__).resolve().parent
+HEADERS = [
+    "arraylist.h",
+    "debug.h",
+    "json_c_version.h",
+    "json_inttypes.h",
+    "json_object.h",
+    "json_object_iterator.h",
+    "json_tokener.h",
+    "json_types.h",
+    "json_util.h",
+    "json_visit.h",
+    "linkhash.h",
+    "printbuf.h",
+    "json_pointer.h",
+    "json_patch.h",
+]
 REPO = "json-c/json-c"
 REVISION = "c378624bcd0beb4b47ff4869c954f6603e9963e0"
 FORMATS = ("plain", "spaced", "pretty", "spaced pretty", "spaced pretty pretty_tab")
@@ -50,11 +66,48 @@ CLI = {
 }
 
 
-def prepare(src, build, args):
+def prepare(src, build, args, sanitize=False):
     db = cmake(
-        src, build, "-DBUILD_SHARED_LIBS=OFF", "-DDISABLE_WERROR=ON", "-DBUILD_APPS=ON"
+        src,
+        build,
+        "-DBUILD_SHARED_LIBS=OFF",
+        "-DDISABLE_WERROR=ON",
+        "-DBUILD_APPS=ON",
+        sanitize=sanitize,
     )
 
+    if not sanitize:
+        upstream_tests(build)
+    programs = {
+        "put_idx": [
+            compile_caller(build, PROJECT / "put_idx.c", [src], sanitize=sanitize)
+        ]
+    }
+    for row in db:
+        if "/json-c.dir/" not in row["output"]:
+            target = Path(row["output"]).parent.stem
+            programs.setdefault(target, []).append(build / row["output"])
+    driver = compile_caller(build, HERE / "fuzz.c", [], sanitize=sanitize)
+    fuzzers = sorted((src / "fuzz").glob("*_fuzzer.cc"))
+    if len(fuzzers) != 4:
+        raise SystemExit("expected four json-c fuzz targets")
+    for fuzzer in fuzzers:
+        name = fuzzer.stem
+        programs[name] = [
+            driver,
+            compile_caller(
+                build,
+                fuzzer,
+                [build, src],
+                "-include",
+                PROJECT / "trace.h",
+                sanitize=sanitize,
+            ),
+        ]
+    return objects(db, "json-c"), build / "libjson-c.a", programs
+
+
+def upstream_tests(build):
     # Check upstream's fixtures too, including the shell-only tests. Replay
     # the C programs directly below because .test merges stdout and stderr.
     if not shutil.which("shellcheck"):
@@ -69,24 +122,6 @@ def prepare(src, build, args):
     if suite.returncode:
         raise SystemExit(suite.stdout + suite.stderr)
     print("C tests passed")
-    programs = {}
-    for row in db:
-        if "/json-c.dir/" not in row["output"]:
-            target = Path(row["output"]).parent.stem
-            programs.setdefault(target, []).append(build / row["output"])
-    driver = compile_fuzzer(build, HERE / "fuzz.c", [])
-    fuzzers = sorted((src / "fuzz").glob("*_fuzzer.cc"))
-    if len(fuzzers) != 4:
-        raise SystemExit("expected four json-c fuzz targets")
-    for fuzzer in fuzzers:
-        name = fuzzer.stem
-        programs[name] = [
-            driver,
-            compile_fuzzer(
-                build, fuzzer, [build, src], "-include", PROJECT / "trace.h"
-            ),
-        ]
-    return objects(db, "json-c"), build / "libjson-c.a", programs
 
 
 def cases(src, work, programs, args):
@@ -100,7 +135,7 @@ def cases(src, work, programs, args):
         if name.endswith("Formatted"):
             for flags in FORMATS:
                 cases[name + "_" + flags.replace(" ", "_")] = [name, *flags.split()]
-        elif name != "json_parse":
+        elif name not in ("json_parse", "put_idx"):
             # test_basic.test and the file-based tests take the fixture directory.
             script = (tests / f"{name}.test").read_text()
             cases[name] = [name, tests] if '"$filename" "$srcdir"' in script else [name]
@@ -115,6 +150,7 @@ def cases(src, work, programs, args):
             f"test cases disagree with upstream fixtures: {sorted(missing)}"
         )
 
+    cases["put_idx"] = ["put_idx"]
     for name in programs:
         if name.endswith("_fuzzer"):
             for seed in SEEDS:

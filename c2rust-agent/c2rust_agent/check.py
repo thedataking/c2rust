@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import re
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,33 +13,63 @@ from .cache import reference
 from .compare import Failure, compare
 from .coverage import covered
 from .edits import edits, snapshot
+from .uses import uses
+
+
+def public_names(headers):
+    # Every word counts, so a private item that shares one can't change either.
+    code = re.sub(r"(?s)/\*.*?\*/|//[^\n]*", "", headers)
+    declared = set(re.findall(r"struct (\w+)", code))
+    defined = set(re.findall(r"(\w+)\s*\{", code))
+    # C callers can't look into a struct that is only declared.
+    return set(re.findall(r"\w+", code)) - (declared - defined)
+
+
+def called(programs):
+    """What the C callers link to, because tests also use internal functions."""
+    objects = {o for objs in programs.values() for o in objs}
+    out = subprocess.check_output(["nm", "-u", *objects], text=True, timeout=30)
+    prefix = "_" if sys.platform == "darwin" else ""
+    return {name.removeprefix(prefix) for name in re.findall(r"(?m)\w+$", out)}
 
 
 async def check(project, args, work, head, current):
-    old, new = edits(head, current, args.items)
-    archive = await compile_rust(current, work)
     src = source(project.REPO, project.REVISION, offline=True)
-    programs, cases, execute, expected = await reference(project, src, args, work)
+    programs, instrumented, cases, execute, expected = await reference(
+        project, src, args, work
+    )
+    public = public_names("\n".join((src / h).read_text() for h in project.HEADERS))
+    public |= called(programs)
+    old, new = edits(head, current, args.items, public)
+    archive = await compile_rust(current, work, sanitize=True)
 
-    async def ordinary():
-        await link(work / "rust", archive, programs)
-        await compare(work / "rust", cases, execute, expected)
+    async def sanitized():
+        await link(work / "rust", archive, instrumented, sanitize=True)
+        await compare(work / "rust", cases, execute, expected, sanitize=True)
+        return []
 
-    async def missing(version, root, changes):
-        lines = await covered(
-            root, work / f"{version}-build", programs, cases, execute, expected
+    async def missing(version, root, lines, marks):
+        ran, used = await asyncio.gather(
+            covered(
+                root, work / f"{version}-build", programs, cases, execute, expected
+            ),
+            uses(root, marks, public, work / f"{version}-marked"),
         )
         return [
             {"version": version, "file": str(path), "line": line}
-            for path, line in sorted(changes)
-            if line not in lines.get(path, ())
+            for path, line in sorted(lines | used)
+            if line not in ran.get(path, ())
         ]
 
-    tasks = [ordinary(), missing("current", current, new)]
-    if old:
-        tasks.append(missing("HEAD", head, old))
-    _, *results = await asyncio.gather(*tasks)
-    return [line for result in results for line in result]
+    runs = [sanitized(), missing("current", current, *new)]
+    if any(old):
+        runs.append(missing("HEAD", head, *old))
+    # A sanitizer explains a crash better than the other runs, so wait for it first.
+    tasks = [asyncio.create_task(run) for run in runs]
+    for task in tasks:
+        # Looking at the exception keeps asyncio from printing it as unhandled.
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    return [line for task in tasks for line in await task]
 
 
 def check_project(project, args):

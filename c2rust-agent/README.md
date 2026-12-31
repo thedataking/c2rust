@@ -70,17 +70,42 @@ with its own project name. Each crate contains both bit depths. For example, use
 for 10 and 12 bits.
 
 `--rust` defaults to the current directory. Use a separate Git repository.
-List free functions in `lib.rs` or `src/*.rs` by their `tools/split_rust` paths,
-including new helpers. Helpers can have `#[inline]`. Top-level comments,
-whitespace and `use` declarations may change. A `use` that gives a name another
-meaning can affect functions that aren't listed, and the check doesn't see that. Other items and existing tests
-must stay intact. New `tests/*.rs` files are allowed but don't run here.
-The checker ignores `target/` and `Cargo.lock`.
 
-Keep `extern` declarations, `#[no_mangle]`, exported parameter and return
-types and ABI. Parameter names and safety may change. New top-level constants
-or types, conditional compilation in edited functions, `todo!` and
-`unimplemented!` are unsupported.
+### What can change
+
+List every new, changed or deleted item in `lib.rs` or `src/*.rs`. Put a long
+list in a file, one item per line, and pass `--items @file`.
+
+| Item | Name |
+| --- | --- |
+| function, struct, enum, union, type alias, constant, static | `src::linkhash::lh_table_resize` |
+| declaration in an `extern "C"` block | `src::linkhash::extern::json_c_get_random_seed` |
+| all of an `impl` block | `src::linkhash::impl::Data`, `src::linkhash::impl::Drop::Data<T>` |
+| all of a trait | `src::linkhash::Pixel` |
+
+Everything else must stay as it is, except comments, whitespace, new `tests/*.rs`
+files, which don't run here, and imports. A new import can't use `*` or `{self}`,
+and may only bind names that don't occur in the old file or that belong to a listed
+item that it replaces. An import can go once nothing uses it. Add a new `use` line
+instead of extending one. The checker ignores `target/` and `Cargo.lock`.
+
+Anything named in the public C headers (`HEADERS` in `projects/*/run.py`) or used by
+the C test programs keeps its type, value, ABI and `#[no_mangle]`. Only function
+bodies, parameter names and safety may change. For example, json-c's `struct
+array_list` is public, so its fields stay. A struct that these headers declare but
+don't define is private. The check compares words, so a private type or constant
+with the name of a public parameter can't change either.
+
+Other functions can lose `#[no_mangle]` and change their signature. Other files
+declare the same C types and functions again. A changed type must change in all of
+them, and nothing may still declare a function that lost `#[no_mangle]` or changed
+its signature, or a changed static.
+
+Unsupported are new or deleted files, modules, macros, conditional compilation,
+`todo!`, `unimplemented!`, and attributes other than `#[inline]`, `#[no_mangle]`,
+and `derive` and `repr` on types.
+
+### Results
 
 The command removes any old `check.json` first, even if tracked. It checks a
 private copy, then writes the result and the accepted commit (`head`) to
@@ -92,22 +117,57 @@ private copy, then writes the result and the accepted commit (`head`) to
 | 1 | `fail` | A check or setup failed. See `kind`, `detail` and, when known, `test`. |
 | 2 | `untested` | Comparisons matched. `untested` lists version, file and 1-based line. |
 
-Failure kinds are `scope`, `stub`, `compiler` (including linking), `output`
-(including exit status), `panic`, `timeout`, `inputs`, `coverage` and `setup`.
+| `kind` | Meaning |
+| --- | --- |
+| `scope` | The edit changes something that isn't listed, public or unsupported. |
+| `stub` | An edited function contains `todo!` or `unimplemented!`. |
+| `compiler` | Compiling or linking failed. |
+| `output`, `panic`, `timeout` | Output or exit status differs from C, Rust panicked, or a program hung. |
+| `sanitizer` | A memory error or leak. If `detail` starts with `C reference`, it is in C and the input has to be excluded. |
+| `inputs`, `coverage`, `setup` | The check itself couldn't run. |
+
+After `untested`, add an input or a C test program that runs the listed lines, such as
+`projects/json-c/put_idx.c`, or make a smaller change. There is no way yet to accept
+lines that no input can reach, such as a branch that the C never takes.
+
 Exit status 3 means wrong usage or an internal error. There is no verdict then.
 
-- Five C runs must agree. `work/check/` caches test objects and output digests
+### What is checked
+
+- Five C runs must agree, and a sixth with ASan, UBSan and leak detection must
+  match and report nothing. `work/check/` caches test programs and output digests
   by source, build settings, tool versions, harness, fixtures and input bytes.
   Separate checks can share this cache. A stream mismatch replays that C input.
-- Both optimized Rust and Rust with branch coverage and debug assertions
-  must match C. Removed lines use instrumented HEAD. Replacements check both
-  sides. The first failure stops the remaining runs.
-- Merge profiles from all callers except inputs listed with reasons in
-  `exclude`. Missing profiles fail. Skip lines with only comments, `use` or
-  brackets, unless only brackets changed.
-  Every other changed line needs a code region, all its regions executed and
-  both outcomes of every recorded branch. In Expat, `dtdCopy` counts and
-  the lines reached in `copyEntityTable` can vary slightly between runs.
+- Optimized Rust with ASan and leak detection, and Rust with branch coverage and
+  debug assertions, must match C. Removed lines use instrumented HEAD.
+  Replacements check both sides. The first failure stops the remaining runs.
+- Every changed line needs a code region, all its regions executed and both outcomes
+  of every recorded branch. Profiles from all callers are merged, except inputs
+  listed with reasons in `exclude`. In Expat, `dtdCopy` counts and the lines reached
+  in `copyEntityTable` can vary slightly between runs.
+- The same holds for unchanged lines that use a changed item, in HEAD for the old
+  version and in the edit for the new one. `rustc` finds them: lines that name the
+  item, and for a type also those that create, move, drop or cast a value of it. If
+  a constant, static or type uses the item, its users count too. A changed item
+  without users needs no test.
+- Comments, imports, indentation and lines with only brackets don't count as
+  changes. A line also counts as changed if it is now inside another kind of branch
+  or loop. The `if`s around a changed line need both outcomes too, because moved
+  code no longer runs when the `if` isn't taken. If it moved between `match` arms,
+  all arms must have run.
+- Each type that a generic function is used with is judged alone. A branch on the
+  type itself never has both outcomes, so put such code in a trait.
 
-Coverage cannot prove equivalence. This check does not detect undefined
-behavior or leaks. Run the small local tests with `uv run --offline pytest`.
+This can't prove equivalence. A `pass` can still hide:
+
+- a wrong result that no input shows, such as a changed boundary in a comparison
+- a path that no test takes and whose own lines didn't change, but which now gets
+  another value or type from a changed line or local constant, or skips code that
+  moved behind a `return` or `break`
+- code that moved into a `for` loop or closure that a test always runs
+- a new pattern in a `match` arm or `matches!` that is on one line with another
+- reads of uninitialized memory, data races, and undefined behavior in Rust that
+  ASan doesn't report, such as aliasing. On macOS this includes reads past the end
+  of a Rust static.
+
+Run the small local tests with `uv run --offline pytest`.

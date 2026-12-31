@@ -8,13 +8,14 @@ from c2rust_agent.build import (
     HERE,
     WORK,
     cmake,
-    compile_fuzzer,
+    compile_caller,
     objects,
 )
 from c2rust_agent.compare import run
 from projects.libexpat.corpora import TARGETS, inputs
 
 PROJECT = Path(__file__).resolve().parent
+HEADERS = ["expat/lib/expat.h", "expat/lib/expat_external.h"]
 REPO = "libexpat/libexpat"
 ARCHIVES = [WORK / "downloads" / f"expat-{name}/public.zip" for name in TARGETS]
 REVISION = "fcdb953df4be9088f9e07ed513364329639e2a06"
@@ -37,7 +38,7 @@ def expand_includes(build, rows):
     row["file"] = str(path)
 
 
-def prepare(src, build, args):
+def prepare(src, build, args, sanitize=False):
     src = src / "expat"
     db = cmake(
         src,
@@ -46,6 +47,7 @@ def prepare(src, build, args):
         "-DEXPAT_BUILD_DOCS=OFF",
         "-DEXPAT_BUILD_EXAMPLES=OFF",
         f"-DEXPAT_BUILD_INTERNAL_TESTS={'ON' if args.internal else 'OFF'}",
+        sanitize=sanitize,
     )
     # With XML_TESTING, CMake compiles the library again inside runtests.
     # Keep those compile flags and archive only that set of library objects.
@@ -78,9 +80,14 @@ def prepare(src, build, args):
         expand_includes(build, rows)
     if args.internal:
         return rows, library, programs
-    driver = compile_fuzzer(build, HERE / "fuzz.c", [])
+    programs["input_context"] = [
+        compile_caller(
+            build, PROJECT / "input_context.c", [src / "lib"], sanitize=sanitize
+        )
+    ]
+    driver = compile_caller(build, HERE / "fuzz.c", [], sanitize=sanitize)
     for name in TARGETS:
-        obj = compile_fuzzer(
+        obj = compile_caller(
             build,
             src / f"fuzz/xml_{name}_fuzzer.c",
             [src / "lib", build],
@@ -88,6 +95,7 @@ def prepare(src, build, args):
             "-Wno-deprecated-declarations",  # trace.h exercises XML_GetInputContext
             "-include",
             PROJECT / "trace.h",
+            sanitize=sanitize,
         )
         programs[name] = [driver, obj]
     return rows, library, programs
@@ -99,14 +107,15 @@ def cases(src, work, programs, args):
     files = inputs(ARCHIVES, work, args.all, args.command == "check")
 
     async def execute(bin_dir, name, env):
-        if name == "runtests":
-            return await run(bin_dir / name, timeout=120, env=env)
+        if name in ("runtests", "input_context"):
+            return await run(bin_dir / name, timeout=600, env=env)
         if name == "test_xmlwf.py":
             env = dict(env, TMPDIR=str(work), PATH=f"{bin_dir}:{os.environ['PATH']}")
             out, err = await run(
                 sys.executable,
                 PROJECT / "xmlwf.py",
                 src / "expat/tests" / name,
+                timeout=300,
                 env=env,
             )
             # The banner contains shutil.which("xmlwf") and unittest prints time.
@@ -119,7 +128,7 @@ def cases(src, work, programs, args):
             bin_dir / name.split("/")[0], files[name], close_fds=False, env=env
         )
 
-    return ["runtests", "test_xmlwf.py", *files], execute
+    return ["input_context", "runtests", "test_xmlwf.py", *files], execute
 
 
 if __name__ == "__main__":

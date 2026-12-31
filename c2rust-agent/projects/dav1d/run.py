@@ -1,10 +1,12 @@
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from c2rust_agent.build import source
+from c2rust_agent.build import compiler, source
 from c2rust_agent.compare import Failure, run
 
 PROJECT = Path(__file__).resolve().parent
@@ -16,10 +18,13 @@ EXTRA_SOURCES = [
     (f"{BASE}/checkasm.git", "0df02535c7435cf3969ca141c9e3ff7b1c1e6c28"),
 ]
 BUILD_SYSTEM = "meson"
+HEADERS = [
+    f"include/dav1d/{n}.h" for n in ("common", "data", "dav1d", "headers", "picture")
+]
 FUZZERS = ("dav1d_fuzzer", "dav1d_fuzzer_mt")
 
 
-def prepare(src, build, args):
+def prepare(src, build, args, sanitize=False):
     data, checkasm = (
         source(*s, offline=args.command == "check") for s in EXTRA_SOURCES
     )
@@ -53,13 +58,16 @@ def prepare(src, build, args):
         "-Dxxhash_muxer=disabled",
         f"-Denable_asm={str(asm).lower()}",
     ]
+    env = os.environ.copy()
+    if sanitize:
+        env["CC"] = shlex.join(compiler(False, sanitize))
     targets = ["tools/dav1d", *(f"tests/libfuzzer/{p}" for p in FUZZERS)]
     if asm:
         targets.append("tests/checkasm")
     with (build / "build.log").open("w") as log:
         for cmd in (setup, ["ninja", "-C", out, *targets]):
             if subprocess.run(
-                cmd, stdout=log, stderr=subprocess.STDOUT, timeout=180
+                cmd, stdout=log, stderr=subprocess.STDOUT, timeout=180, env=env
             ).returncode:
                 raise SystemExit(f"C build failed, see {log.name}")
 

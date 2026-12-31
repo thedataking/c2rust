@@ -43,7 +43,9 @@ def main(argv=None):
 def cli(argv):
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    check = commands.add_parser("check", help="check edits against HEAD and C")
+    check = commands.add_parser(
+        "check", help="check edits against HEAD and C", fromfile_prefix_chars="@"
+    )
     check.add_argument("--rust", type=Path, default=Path.cwd())
     check.add_argument("--items", nargs="+", required=True)
     check.set_defaults(internal=False, all=False, refactored=False)

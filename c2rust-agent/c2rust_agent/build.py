@@ -3,9 +3,11 @@
 import asyncio
 import fcntl
 import json
+import os
 import subprocess
 import sys
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 
 from .compare import Failure, run
@@ -14,6 +16,26 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 WORK = HERE.parent / "work"
 TOOLS = ROOT / "target/release"
+CLANG = os.environ.get(
+    "CLANG_PATH",
+    "/opt/homebrew/opt/llvm/bin/clang" if sys.platform == "darwin" else "clang",
+)
+SANITIZE = "-fsanitize=address,undefined"
+
+
+@cache
+def sdk():
+    return subprocess.check_output(
+        ["xcrun", "--show-sdk-path"], text=True, timeout=10
+    ).strip()
+
+
+def compiler(cxx, sanitize):
+    if not sanitize:
+        return ["c++" if cxx else "cc"]
+    # Apple's Clang has no leak detector. Use one runtime even with a Rust archive.
+    flags = ["-isysroot", sdk()] if sys.platform == "darwin" else []
+    return [CLANG + ("++" if cxx else ""), SANITIZE, *flags]
 
 
 @contextmanager
@@ -54,29 +76,19 @@ def source(repo, revision, *, offline):
     return path
 
 
-def cmake(src, build, *options):
+def cmake(src, build, *options, sanitize=False):
     flags = "-O2"
+    if sanitize:
+        options = (*options, f"-DCMAKE_C_COMPILER={CLANG}")
+        flags += " " + SANITIZE
     if sys.platform == "darwin":
         flags += f' -D_DONT_USE_CTYPE_INLINE_ -I"{HERE / "sdk"}"'
-        sdk = subprocess.check_output(
-            ["xcrun", "--show-sdk-path"], text=True, timeout=10
-        ).strip()
-        options = (*options, f"-DCMAKE_OSX_SYSROOT={sdk}")
+        options = (*options, f"-DCMAKE_OSX_SYSROOT={sdk()}")
+    options = (*options, "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+    configure = ["cmake", "--fresh", "-S", src, "-B", build, "-G", "Ninja", *options]
     with (build / "build.log").open("w") as log:
         for command in [
-            [
-                "cmake",
-                "--fresh",
-                "-S",
-                src,
-                "-B",
-                build,
-                "-G",
-                "Ninja",
-                *options,
-                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-                f"-DCMAKE_C_FLAGS={flags}",
-            ],
+            [*configure, f"-DCMAKE_C_FLAGS={flags}"],
             ["cmake", "--build", build],
         ]:
             if subprocess.run(
@@ -157,19 +169,24 @@ def translate(build, rows, refactor):
     return crate
 
 
-async def compile_rust(crate, build, coverage=False):
+async def compile_rust(crate, build, coverage=False, sanitize=False):
     archive = build / "libtranslated.a"
     flags = (
         ["-Cinstrument-coverage", "-Zcoverage-options=branch", "-Cdebug-assertions"]
         if coverage
         else []
     )
+    if sanitize:
+        flags += ["-Zsanitizer=address", "-Cforce-frame-pointers"]
+        if sys.platform == "darwin":
+            # Apple's linker rejects ASan's initializer pointers in both crates.
+            flags.append("-Cllvm-args=-asan-globals=0")
     cmd = ["rustc", *rustc_args(crate.resolve() / "lib.rs"), *flags, "-o", archive]
     await run(*cmd, kind="compiler", cwd=ROOT, timeout=120)
     return archive
 
 
-async def link(directory, library, programs, coverage=False):
+async def link(directory, library, programs, coverage=False, sanitize=False):
     directory.mkdir(exist_ok=True)
     flags = []
     if coverage:
@@ -188,19 +205,21 @@ async def link(directory, library, programs, coverage=False):
     async def link_program(name, objs):
         if not objs:
             raise Failure("setup", f"no objects for {name}")
-        compiler = "c++" if any(str(o).endswith(".cc.o") for o in objs) else "cc"
+        cxx = any(str(o).endswith(".cc.o") for o in objs)
         async with slots:
             args = [*objs, library, *flags, "-lm", "-lpthread", "-o", directory / name]
-            await run(compiler, *args, kind="compiler")
+            await run(*compiler(cxx, sanitize), *args, kind="compiler")
 
     await asyncio.gather(*(link_program(n, objs) for n, objs in programs.items()))
 
 
-def compile_fuzzer(build, src, includes, *flags):
+def compile_caller(build, src, includes, *flags, sanitize=False):
     obj = build / (src.name + ".o")
-    compiler = ["c++", "-std=c++17"] if src.suffix == ".cc" else ["cc"]
+    cmd = compiler(src.suffix == ".cc", sanitize)
+    if src.suffix == ".cc":
+        cmd.append("-std=c++17")
     subprocess.run(
-        [*compiler, "-O2", *(f"-I{x}" for x in includes), *flags, "-c", src, "-o", obj],
+        [*cmd, "-O2", *(f"-I{x}" for x in includes), *flags, "-c", src, "-o", obj],
         check=True,
         timeout=30,
     )
