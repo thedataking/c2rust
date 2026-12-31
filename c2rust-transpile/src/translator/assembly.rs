@@ -515,41 +515,6 @@ fn asm_is_att_syntax(asm: &str) -> bool {
     }
 }
 
-/// If applicable, maps the index of an input operand to the
-/// output operand it is tied to.
-///
-/// Utilizes the fact that GNU inline assembly specifies all
-/// operands in a particular order of [output1, ... outputN]
-/// followed by [input1, ..., inputN] where the indices for all
-/// input operands are indexed relative to the size of the
-/// output operand sequence.
-fn tied_output_operand_idx(
-    idx: usize,
-    num_output_operands: usize,
-    tied_operands: &HashMap<(usize, bool), usize>,
-) -> usize {
-    if let Some(adj_idx) = idx.checked_sub(num_output_operands) {
-        // will only be Some(idx) if it was an input operand
-        match tied_operands.get(&(adj_idx, false)) {
-            Some(&out_idx) => {
-                return out_idx;
-            }
-            None => {
-                // get number of tied inputs before this index
-                // TODO: can calculate this once before the call, not once for each input
-                let num_tied_before = tied_operands
-                    .keys()
-                    .filter(|&&(iidx, is_out)| !is_out && iidx < adj_idx)
-                    .count();
-                // shift the original index by the number of tied input operands prior to the current one
-                return idx - num_tied_before;
-            }
-        };
-    }
-
-    idx
-}
-
 /// Rewrite a LLVM inline assembly template string into an asm!-compatible one
 /// by translating its references to operands (of the form $0 or $x0) to {0} or
 /// {0:y} (and wrapping mem-only references in square brackets).
@@ -836,9 +801,7 @@ impl<'c> Translation<'c> {
         let rewritten_asm = rewrite_asm(
             asm,
             att_syntax,
-            |idx: usize| {
-                new_idx_for_orig(tied_output_operand_idx(idx, outputs.len(), &tied_operands))
-            },
+            new_idx_for_orig,
             |ref_str: &str| {
                 if let Ok(idx) = ref_str.parse::<usize>() {
                     outputs

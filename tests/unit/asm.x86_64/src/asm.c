@@ -68,6 +68,13 @@ int six(void) {
     return out;
 }
 
+// An untied input after a tied one.
+int tied_first(int a, int b) {
+    int out;
+    asm("sub %2, %0" : "=r"(out) : "0"(a), "r"(b));
+    return out;
+}
+
 void entry(const unsigned int buffer_size, int buffer[const])
 {
     int i = 0;
@@ -78,4 +85,5 @@ void entry(const unsigned int buffer_size, int buffer[const])
     buffer[i++] = mul2(6);
     buffer[i++] = mul2_2(6);
     buffer[i++] = six();
+    buffer[i++] = tied_first(9, 4);
 }
